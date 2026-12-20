@@ -1,0 +1,13 @@
+[package]
+name = "vault-notes"
+version = "0.1.0"
+edition = "2021"
+description = "A local Markdown notes vault with wiki-links, backlinks, search and a graph view."
+license = "MIT"
+
+[dependencies]
+eframe = "0.38"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+opt-level = 3
