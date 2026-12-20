@@ -1,0 +1,9 @@
+{
+  "id": "obsidian-gps",
+  "name": "Offline Map",
+  "version": "1.0.0",
+  "minAppVersion": "1.0.0",
+  "description": "Show a place on a bundled offline world map. No network access, no location tracking.",
+  "author": "",
+  "isDesktopOnly": false
+}

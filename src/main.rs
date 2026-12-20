@@ -1,18 +1,24 @@
-//! Vault Notes: a local Markdown notes app with wiki-links, backlinks, tags, search and a graph view.
+//! Vault Notes: a local Markdown notes app with wiki-links, backlinks, tags, search, tabs and a graph view.
 
+mod plugins;
 mod vault;
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vault::{links, tags, Vault};
 
-const ACCENT: Color32 = Color32::from_rgb(138, 110, 230);
+// Default dark palette of the original's standard theme (the person's vault uses it, no custom theme).
+const ACCENT: Color32 = Color32::from_rgb(138, 92, 245);
 const BG: Color32 = Color32::from_rgb(30, 30, 30);
 const PANEL: Color32 = Color32::from_rgb(38, 38, 38);
-const RIBBON: Color32 = Color32::from_rgb(44, 44, 44);
-const MUTED: Color32 = Color32::from_rgb(150, 150, 150);
+const BORDER: Color32 = Color32::from_rgb(54, 54, 54);
+const HOVER: Color32 = Color32::from_rgb(52, 52, 52);
+const TEXT: Color32 = Color32::from_rgb(218, 218, 218);
+const MUTED: Color32 = Color32::from_rgb(153, 153, 153);
+const FAINT: Color32 = Color32::from_rgb(102, 102, 102);
 const SCREENSHOT_FRAMES: u64 = 120;
 
 fn main() -> eframe::Result {
@@ -52,18 +58,33 @@ fn main() -> eframe::Result {
 }
 
 fn style(ctx: &egui::Context) {
+    // Use the Windows interface font when present, like the original does; fall back to egui's own.
+    if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/segoeui.ttf") {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("ui".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "ui".into());
+        ctx.set_fonts(fonts);
+    }
     let mut v = egui::Visuals::dark();
     v.panel_fill = PANEL;
     v.window_fill = PANEL;
+    v.window_stroke = Stroke::new(1.0, BORDER);
     v.extreme_bg_color = BG;
+    v.override_text_color = Some(TEXT);
     v.selection.bg_fill = ACCENT.linear_multiply(0.45);
     v.hyperlink_color = ACCENT;
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(60, 60, 60);
-    v.widgets.active.weak_bg_fill = ACCENT.linear_multiply(0.6);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    v.widgets.inactive.bg_fill = Color32::from_rgb(50, 50, 50);
+    v.widgets.hovered.weak_bg_fill = HOVER;
+    v.widgets.hovered.bg_stroke = Stroke::NONE;
+    v.widgets.active.weak_bg_fill = HOVER;
     ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
-        s.spacing.item_spacing = Vec2::new(6.0, 5.0);
-        s.spacing.button_padding = Vec2::new(8.0, 4.0);
+        s.spacing.item_spacing = Vec2::new(6.0, 4.0);
+        s.spacing.button_padding = Vec2::new(6.0, 3.0);
+        s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+        s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
     });
 }
 
@@ -75,17 +96,31 @@ enum Side {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum View {
-    Edit,
-    Read,
+enum RightTab {
+    Backlinks,
+    Outgoing,
+    Tags,
+    Outline,
+}
+
+#[derive(PartialEq, Clone)]
+enum Tab {
+    Empty,
+    Note(String),
     Graph,
 }
 
 struct App {
     vault: Vault,
     current: Option<usize>,
+    tabs: Vec<Tab>,
+    active: usize,
+    history: Vec<String>,
+    hist_pos: usize,
     side: Side,
-    view: View,
+    right: RightTab,
+    editing: bool,
+    collapsed: HashSet<String>,
     search: String,
     tag_filter: Option<String>,
     rename: String,
@@ -93,6 +128,7 @@ struct App {
     status: String,
     dirty_since: Option<Instant>,
     switcher: Option<String>,
+    settings: bool,
     graph: Vec<Vec2>,
     graph_settle: u32,
     screenshot: Option<PathBuf>,
@@ -117,28 +153,35 @@ fn default_vault() -> PathBuf {
 }
 
 const SAMPLES: &[(&str, &str)] = &[
-    ("Welcome", "# Welcome to your vault\n\nThis vault is just a folder of **Markdown** files on your computer. Nothing leaves this machine.\n\n## Getting around\n- Link notes by typing double square brackets, like [[Ideas]] or [[Projects/Garden plan]].\n- Click a link to a note that doesn't exist yet to create it: [[Book notes]].\n- See every note that links here under *Linked mentions* on the right.\n- Open the **graph** to see how your notes connect.\n\n## Shortcuts\n- `Ctrl+N` new note\n- `Ctrl+O` quick switcher\n- `Ctrl+E` switch between editing and reading\n- `Ctrl+G` graph view\n\n> Tip: tag notes with words like #start to find them in the Tags panel.\n"),
-    ("Ideas", "# Ideas\n\nA scratchpad for loose thoughts. #idea\n\n- [x] Try writing one note a day\n- [ ] Connect this note to [[Welcome]]\n- [ ] Plan the [[Projects/Garden plan]]\n\n---\n\nRandom thought: small notes that link to each other beat one giant document.\n"),
-    ("Projects/Garden plan", "# Garden plan\n\nStatus: *planning* #project #outdoors\n\n1. Measure the beds\n2. Pick seeds from the [[Reading list]]\n3. Water schedule\n\n```\nbed A: tomatoes, basil\nbed B: beans\n```\n\nBack to [[Ideas]].\n"),
-    ("Reading list", "# Reading list\n\n- A book about soil #idea\n- Notes on habits\n\nRelated: [[Ideas]]\n"),
-    ("Daily/2026-12-19", "# Saturday\n\nCleaned up the [[Projects/Garden plan]] and added to [[Ideas]]. #journal\n"),
+    ("Welcome", "This vault is just a folder of **Markdown** files on your computer. Nothing leaves this machine.\n\n## Getting around\n- Link notes by typing double square brackets, like [[Ideas]] or [[Projects/Garden plan]].\n- Click a link to a note that doesn't exist yet to create it: [[Book notes]].\n- See every note that links here in the right sidebar.\n- Open the **graph** to see how your notes connect.\n\n## Shortcuts\n- `Ctrl+N` new note\n- `Ctrl+O` quick switcher\n- `Ctrl+E` switch between editing and reading\n- `Ctrl+G` graph view\n- `Ctrl+click` a note to open it in a new tab\n\n> Tip: tag notes with words like #start to find them in the Tags panel.\n"),
+    ("Ideas", "A scratchpad for loose thoughts. #idea\n\n- [x] Try writing one note a day\n- [ ] Connect this note to [[Welcome]]\n- [ ] Plan the [[Projects/Garden plan]]\n\n---\n\nRandom thought: small notes that link to each other beat one giant document.\n"),
+    ("Projects/Garden plan", "Status: *planning* #project #outdoors\n\n## Steps\n1. Measure the beds\n2. Pick seeds from the [[Reading list]]\n3. Water schedule\n\n```\nbed A: tomatoes, basil\nbed B: beans\n```\n\nBack to [[Ideas]].\n"),
+    ("Reading list", "- A book about soil #idea\n- Notes on habits\n\nRelated: [[Ideas]]\n"),
+    ("Daily/2026-12-19", "Cleaned up the [[Projects/Garden plan]] and added to [[Ideas]]. #journal\n"),
 ];
 
 impl App {
     fn new(screenshot: Option<PathBuf>) -> Self {
         // Screenshots use a throwaway sample vault so a check never captures the person's own notes.
         let root = if screenshot.is_some() {
-            let d = std::env::temp_dir().join(format!("vault-notes-shot-{}", std::process::id()));
+            let d = std::env::temp_dir().join(format!("vault-notes-shot-{}", std::process::id())).join("Sample vault");
             let _ = std::fs::remove_dir_all(&d);
             d
         } else {
             default_vault()
         };
+        let shot = screenshot.is_some();
         let mut app = Self {
             vault: Vault { root: root.clone(), notes: Vec::new() },
             current: None,
+            tabs: vec![Tab::Empty],
+            active: 0,
+            history: Vec::new(),
+            hist_pos: 0,
             side: Side::Files,
-            view: View::Read,
+            right: RightTab::Backlinks,
+            editing: false,
+            collapsed: HashSet::new(),
             search: String::new(),
             tag_filter: None,
             rename: String::new(),
@@ -146,6 +189,7 @@ impl App {
             status: String::new(),
             dirty_since: None,
             switcher: None,
+            settings: false,
             graph: Vec::new(),
             graph_settle: 0,
             screenshot,
@@ -154,6 +198,13 @@ impl App {
             shot_requested: false,
         };
         app.open_vault(root);
+        if shot {
+            // Show a second tab so the picture includes the tab bar in use.
+            if let Some(i) = app.vault.find("Ideas") {
+                app.tabs.insert(0, Tab::Note(app.vault.notes[i].name.clone()));
+                app.active = 1;
+            }
+        }
         app
     }
 
@@ -168,10 +219,16 @@ impl App {
                 }
                 self.vault = v;
                 self.vault_input = root.display().to_string();
+                self.tabs = vec![Tab::Empty];
+                self.active = 0;
+                self.history.clear();
+                self.hist_pos = 0;
                 self.current = None;
                 self.graph.clear();
                 let start = self.vault.find("Welcome").or(if self.vault.notes.is_empty() { None } else { Some(0) });
-                self.select(start);
+                if start.is_some() {
+                    self.select(start, false);
+                }
                 self.status = format!("Opened {} notes", self.vault.notes.len());
                 if self.screenshot.is_none() {
                     if let Some(f) = config_file() {
@@ -184,13 +241,80 @@ impl App {
         }
     }
 
-    fn select(&mut self, i: Option<usize>) {
+    /// Point `current` at the active tab's note (indexes move when notes are created or renamed).
+    fn sync_current(&mut self) {
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        self.current = match self.tabs.get(self.active) {
+            Some(Tab::Note(n)) => self.vault.notes.iter().position(|x| &x.name == n),
+            _ => None,
+        };
+    }
+
+    fn activate(&mut self, k: usize) {
         self.flush();
-        self.current = i;
-        self.rename = i.map(|i| self.vault.notes[i].name.clone()).unwrap_or_default();
-        if self.view == View::Graph {
-            self.view = View::Read;
+        self.active = k;
+        self.sync_current();
+        self.rename = self.current.map(|i| self.vault.notes[i].name.clone()).unwrap_or_default();
+    }
+
+    /// Open note `i` in the active tab, or a new tab; a note already open in a tab is switched to.
+    fn select(&mut self, i: Option<usize>, new_tab: bool) {
+        let Some(i) = i else { return };
+        let name = self.vault.notes[i].name.clone();
+        let tab = Tab::Note(name.clone());
+        let k = if let Some(k) = self.tabs.iter().position(|t| *t == tab) {
+            k
+        } else if new_tab {
+            self.tabs.push(tab);
+            self.tabs.len() - 1
+        } else {
+            self.tabs[self.active] = tab;
+            self.active
+        };
+        self.history.truncate(self.hist_pos + 1);
+        if self.history.last() != Some(&name) {
+            self.history.push(name);
         }
+        self.hist_pos = self.history.len() - 1;
+        self.activate(k);
+    }
+
+    fn go_history(&mut self, step: isize) {
+        let pos = self.hist_pos as isize + step;
+        if pos < 0 || pos as usize >= self.history.len() {
+            return;
+        }
+        self.hist_pos = pos as usize;
+        let name = self.history[self.hist_pos].clone();
+        if self.vault.notes.iter().any(|n| n.name == name) {
+            self.tabs[self.active] = Tab::Note(name);
+            let k = self.active;
+            self.activate(k);
+        }
+    }
+
+    fn close_tab(&mut self, k: usize) {
+        self.flush();
+        self.tabs.remove(k);
+        if self.tabs.is_empty() {
+            self.tabs.push(Tab::Empty);
+        }
+        if self.active >= k && self.active > 0 {
+            self.active -= 1;
+        }
+        let a = self.active;
+        self.activate(a);
+    }
+
+    fn open_graph(&mut self) {
+        let k = match self.tabs.iter().position(|t| *t == Tab::Graph) {
+            Some(k) => k,
+            None => {
+                self.tabs.push(Tab::Graph);
+                self.tabs.len() - 1
+            }
+        };
+        self.activate(k);
     }
 
     /// Save pending edits now (on switching notes, closing, and after a short pause in typing).
@@ -204,10 +328,10 @@ impl App {
         }
     }
 
-    fn open_link(&mut self, target: &str) {
+    fn open_link(&mut self, target: &str, new_tab: bool) {
         let i = match self.vault.find(target) {
             Some(i) => Some(i),
-            None => match self.vault.create(target, &format!("# {}\n\n", vault::clean_name(target).rsplit('/').next().unwrap_or(""))) {
+            None => match self.vault.create(target, "") {
                 Ok(i) => {
                     self.graph.clear();
                     self.status = format!("Created {target}");
@@ -219,30 +343,81 @@ impl App {
                 }
             },
         };
-        if i.is_some() {
-            self.select(i);
-        }
+        self.select(i, new_tab);
     }
 
     fn new_note(&mut self) {
+        self.flush();
         let name = self.vault.unused_name("Untitled");
         match self.vault.create(&name, "") {
             Ok(i) => {
                 self.graph.clear();
-                self.select(Some(i));
-                self.view = View::Edit;
+                self.select(Some(i), false);
+                self.editing = true;
             }
             Err(e) => self.status = format!("Couldn't create note: {e}"),
         }
     }
 
+    fn trash_current(&mut self) {
+        let Some(i) = self.current else { return };
+        self.dirty_since = None;
+        let name = self.vault.notes[i].name.clone();
+        match self.vault.trash(i) {
+            Ok(()) => {
+                self.tabs.retain(|t| *t != Tab::Note(name.clone()));
+                if self.tabs.is_empty() {
+                    self.tabs.push(Tab::Empty);
+                }
+                self.history.retain(|h| *h != name);
+                self.hist_pos = self.history.len().saturating_sub(1);
+                self.graph.clear();
+                self.status = "Moved to .trash".into();
+                let a = self.active;
+                self.activate(a);
+            }
+            Err(e) => self.status = format!("Couldn't delete: {e}"),
+        }
+    }
+
+    fn rename_current(&mut self) {
+        let Some(i) = self.current else { return };
+        let old = self.vault.notes[i].name.clone();
+        if self.rename.trim() == old || self.rename.trim().is_empty() {
+            self.rename = old;
+            return;
+        }
+        self.flush();
+        match self.vault.rename(i, &self.rename) {
+            Ok(j) => {
+                let new = self.vault.notes[j].name.clone();
+                for t in self.tabs.iter_mut() {
+                    if *t == Tab::Note(old.clone()) {
+                        *t = Tab::Note(new.clone());
+                    }
+                }
+                for h in self.history.iter_mut() {
+                    if *h == old {
+                        *h = new.clone();
+                    }
+                }
+                self.graph.clear();
+                self.status = "Renamed".into();
+            }
+            Err(e) => self.status = format!("Couldn't rename: {e}"),
+        }
+        self.sync_current();
+        self.rename = self.current.map(|i| self.vault.notes[i].name.clone()).unwrap_or_default();
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let (n, o, e, g) = ctx.input_mut(|i| {
+        let (n, o, e, g, w) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::N),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::E),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::G),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::W),
             )
         });
         if n {
@@ -252,281 +427,404 @@ impl App {
             self.switcher = Some(String::new());
         }
         if e && self.current.is_some() {
-            self.view = if self.view == View::Edit { View::Read } else { View::Edit };
+            self.editing = !self.editing;
         }
         if g {
-            self.view = if self.view == View::Graph { View::Read } else { View::Graph };
+            self.open_graph();
+        }
+        if w {
+            let a = self.active;
+            self.close_tab(a);
         }
     }
 
     fn ribbon(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.vertical_centered(|ui| {
-            let icon = |ui: &mut egui::Ui, glyph: &str, tip: &str, on: bool| {
-                let text = RichText::new(glyph).size(18.0).color(if on { ACCENT } else { MUTED });
-                ui.add(egui::Button::new(text).frame(false).min_size(Vec2::splat(32.0))).on_hover_text(tip).clicked()
-            };
-            if icon(ui, "📁", "Files", self.side == Side::Files) {
-                self.side = Side::Files;
-            }
-            if icon(ui, "🔍", "Search", self.side == Side::Search) {
-                self.side = Side::Search;
-            }
-            if icon(ui, "#", "Tags", self.side == Side::Tags) {
-                self.side = Side::Tags;
-            }
-            ui.add_space(10.0);
-            if icon(ui, "☸", "Graph view (Ctrl+G)", self.view == View::Graph) {
-                self.view = if self.view == View::Graph { View::Read } else { View::Graph };
-            }
-            if icon(ui, "🔀", "Quick switcher (Ctrl+O)", self.switcher.is_some()) {
+            if icon(ui, "⇄", "Open quick switcher (Ctrl+O)", self.switcher.is_some()) {
                 self.switcher = Some(String::new());
             }
-            if icon(ui, "✚", "New note (Ctrl+N)", false) {
+            if icon(ui, "◎", "Open graph view (Ctrl+G)", self.tabs.get(self.active) == Some(&Tab::Graph)) {
+                self.open_graph();
+            }
+            if icon(ui, "✚", "Create new note (Ctrl+N)", false) {
                 self.new_note();
+            }
+        });
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
+            if icon(ui, "⚙", "Settings", self.settings) {
+                self.settings = !self.settings;
             }
         });
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        let mut open: Option<usize> = None;
-        match self.side {
-            Side::Files => {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("FILES").small().color(MUTED).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("✚").on_hover_text("New note").clicked() {
-                            self.new_note();
-                        }
-                    });
-                });
-                ui.separator();
-                egui::ScrollArea::vertical().id_salt("files").auto_shrink([false, false]).max_height(ui.available_height() - 64.0).show(ui, |ui| {
-                    let mut last_folder = String::new();
-                    for (i, n) in self.vault.notes.iter().enumerate() {
-                        let folder = n.name.rsplit_once('/').map(|(f, _)| f).unwrap_or("");
-                        if folder != last_folder {
-                            if !folder.is_empty() {
-                                ui.label(RichText::new(format!("▾ {folder}")).color(MUTED));
-                            }
-                            last_folder = folder.to_string();
-                        }
-                        let indent = if folder.is_empty() { 0.0 } else { 14.0 };
-                        ui.horizontal(|ui| {
-                            ui.add_space(indent);
-                            if ui.selectable_label(self.current == Some(i), n.title()).clicked() {
-                                open = Some(i);
-                            }
-                        });
-                    }
-                });
-            }
-            Side::Search => {
-                ui.label(RichText::new("SEARCH").small().color(MUTED).strong());
-                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search notes…").desired_width(f32::INFINITY));
-                ui.separator();
-                let q = self.search.to_lowercase();
-                egui::ScrollArea::vertical().id_salt("search").auto_shrink([false, false]).max_height(ui.available_height() - 64.0).show(ui, |ui| {
-                    if q.trim().is_empty() {
-                        ui.label(RichText::new("Type to search names and text.").color(MUTED));
-                        return;
-                    }
-                    let mut hits = 0;
-                    for (i, n) in self.vault.notes.iter().enumerate() {
-                        let lower = n.text.to_lowercase();
-                        let pos = lower.find(&q);
-                        if pos.is_none() && !n.name.to_lowercase().contains(&q) {
-                            continue;
-                        }
-                        hits += 1;
-                        if ui.selectable_label(self.current == Some(i), RichText::new(n.title()).strong()).clicked() {
-                            open = Some(i);
-                        }
-                        if let Some(p) = pos {
-                            let line = n.text[line_start(&n.text, p)..].lines().next().unwrap_or("");
-                            ui.label(RichText::new(truncate(line.trim(), 80)).small().color(MUTED));
-                        }
-                    }
-                    ui.label(RichText::new(format!("{hits} result(s)")).small().color(MUTED));
-                });
-            }
-            Side::Tags => {
-                ui.label(RichText::new("TAGS").small().color(MUTED).strong());
-                ui.separator();
-                let mut all: Vec<(String, usize)> = Vec::new();
-                for n in &self.vault.notes {
-                    for t in tags(&n.text) {
-                        match all.iter_mut().find(|(x, _)| *x == t) {
-                            Some(e) => e.1 += 1,
-                            None => all.push((t, 1)),
-                        }
-                    }
-                }
-                all.sort();
-                egui::ScrollArea::vertical().id_salt("tags").auto_shrink([false, false]).max_height(ui.available_height() - 64.0).show(ui, |ui| {
-                    for (t, c) in &all {
-                        let on = self.tag_filter.as_deref() == Some(t.as_str());
-                        if ui.selectable_label(on, format!("#{t}   {c}")).clicked() {
-                            self.tag_filter = if on { None } else { Some(t.clone()) };
-                        }
-                        if on {
-                            for (i, n) in self.vault.notes.iter().enumerate() {
-                                if tags(&n.text).contains(t) {
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(14.0);
-                                        if ui.link(n.title()).clicked() {
-                                            open = Some(i);
-                                        }
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    if all.is_empty() {
-                        ui.label(RichText::new("No #tags yet.").color(MUTED));
-                    }
-                });
-            }
-        }
-        if open.is_some() {
-            self.select(open);
-        }
-        // Vault switcher at the bottom.
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+        // Sidebar tab header.
+        ui.horizontal(|ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let go = ui.button("Open").on_hover_text("Open this folder as the vault").clicked();
-                let r = ui.add(egui::TextEdit::singleline(&mut self.vault_input).desired_width(f32::INFINITY));
-                if go || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                    self.open_vault(PathBuf::from(self.vault_input.trim()));
+            for (s, glyph, tip) in [(Side::Files, "▤", "Files"), (Side::Search, "⌕", "Search"), (Side::Tags, "#", "Tags")] {
+                if icon(ui, glyph, tip, self.side == s) {
+                    self.side = s;
+                }
+            }
+        });
+        line(ui);
+        let footer = 38.0;
+        let mut open: Option<(usize, bool)> = None;
+        let body_h = ui.available_height() - footer;
+        ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
+            ui.set_min_height(body_h);
+            match self.side {
+                Side::Files => self.files(ui, &mut open),
+                Side::Search => self.search_pane(ui, &mut open),
+                Side::Tags => self.tags_pane(ui, &mut open),
+            }
+        });
+        if let Some((i, new_tab)) = open {
+            self.select(Some(i), new_tab);
+        }
+        // Vault name footer, like the original's vault switcher.
+        line(ui);
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            let name = self.vault.root.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "Vault".into());
+            if ui.add(egui::Button::new(RichText::new(format!("{name}  ⇅")).strong()).frame(false)).on_hover_text("Switch vault").clicked() {
+                self.settings = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(4.0);
+                if icon(ui, "⚙", "Settings", false) {
+                    self.settings = true;
                 }
             });
-            ui.label(RichText::new("VAULT FOLDER").small().color(MUTED).strong());
-            ui.separator();
         });
     }
 
-    fn note_header(&mut self, ui: &mut egui::Ui, i: usize) {
+    fn files(&mut self, ui: &mut egui::Ui, open: &mut Option<(usize, bool)>) {
         ui.horizontal(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut self.rename).font(egui::TextStyle::Heading).frame(egui::Frame::NONE).desired_width(ui.available_width() - 260.0));
-            if r.lost_focus() && self.rename.trim() != self.vault.notes[i].name {
-                self.flush();
-                match self.vault.rename(i, &self.rename) {
-                    Ok(j) => {
-                        self.current = Some(j);
-                        self.graph.clear();
-                        self.status = "Renamed".into();
-                    }
-                    Err(e) => self.status = format!("Couldn't rename: {e}"),
-                }
-                self.rename = self.vault.notes[self.current.unwrap()].name.clone();
+            ui.add_space(ui.available_width() / 2.0 - 34.0);
+            if icon(ui, "✚", "New note", false) {
+                self.new_note();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("🗑").on_hover_text("Move to the vault's .trash folder").clicked() {
-                    self.dirty_since = None;
-                    match self.vault.trash(i) {
-                        Ok(()) => {
-                            self.current = None;
-                            self.graph.clear();
-                            self.status = "Moved to .trash".into();
-                        }
-                        Err(e) => self.status = format!("Couldn't delete: {e}"),
-                    }
-                    return;
+            let all_collapsed = !self.collapsed.is_empty();
+            if icon(ui, if all_collapsed { "⊞" } else { "⊟" }, if all_collapsed { "Expand all" } else { "Collapse all" }, false) {
+                if all_collapsed {
+                    self.collapsed.clear();
+                } else {
+                    self.collapsed = self.vault.notes.iter().filter_map(|n| n.name.rsplit_once('/').map(|(f, _)| f.to_string())).flat_map(|f| ancestors(&f)).collect();
                 }
-                ui.selectable_value(&mut self.view, View::Read, "📖 Read");
-                ui.selectable_value(&mut self.view, View::Edit, "✏ Edit");
+            }
+        });
+        let ctrl = ui.input(|i| i.modifiers.command);
+        egui::ScrollArea::vertical().id_salt("files").auto_shrink([false, false]).show(ui, |ui| {
+            let mut shown_folders: HashSet<String> = HashSet::new();
+            for i in tree_order(&self.vault) {
+                let name = self.vault.notes[i].name.clone();
+                let parts: Vec<&str> = name.split('/').collect();
+                // Folder rows for this note's folders not yet shown.
+                let mut hidden = false;
+                for d in 1..parts.len() {
+                    let folder = parts[..d].join("/");
+                    if hidden {
+                        break;
+                    }
+                    if shown_folders.insert(folder.clone()) {
+                        let closed = self.collapsed.contains(&folder);
+                        if tree_row(ui, d - 1, &format!("{} {}", if closed { "▸" } else { "▾" }, parts[d - 1]), false, MUTED).clicked() {
+                            if closed {
+                                self.collapsed.remove(&folder);
+                            } else {
+                                self.collapsed.insert(folder.clone());
+                            }
+                        }
+                    }
+                    hidden = self.collapsed.contains(&folder);
+                }
+                if hidden {
+                    continue;
+                }
+                let r = tree_row(ui, parts.len() - 1, parts[parts.len() - 1], self.current == Some(i), TEXT);
+                if r.clicked() {
+                    *open = Some((i, ctrl));
+                }
+                if r.middle_clicked() {
+                    *open = Some((i, true));
+                }
+            }
+        });
+    }
+
+    fn search_pane(&mut self, ui: &mut egui::Ui, open: &mut Option<(usize, bool)>) {
+        ui.add_space(4.0);
+        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search...").desired_width(f32::INFINITY));
+        let q = self.search.to_lowercase();
+        egui::ScrollArea::vertical().id_salt("search").auto_shrink([false, false]).show(ui, |ui| {
+            if q.trim().is_empty() {
+                return;
+            }
+            let mut hits = 0;
+            for (i, n) in self.vault.notes.iter().enumerate() {
+                let lower = n.text.to_lowercase();
+                let pos = lower.find(&q);
+                if pos.is_none() && !n.name.to_lowercase().contains(&q) {
+                    continue;
+                }
+                hits += 1;
+                if ui.selectable_label(self.current == Some(i), RichText::new(n.title()).strong()).clicked() {
+                    *open = Some((i, false));
+                }
+                if let Some(p) = pos {
+                    let line = n.text[line_start(&n.text, p)..].lines().next().unwrap_or("");
+                    ui.label(RichText::new(truncate(line.trim(), 80)).small().color(MUTED));
+                }
+            }
+            ui.label(RichText::new(format!("{hits} result(s)")).small().color(MUTED));
+        });
+    }
+
+    fn tags_pane(&mut self, ui: &mut egui::Ui, open: &mut Option<(usize, bool)>) {
+        let mut all: Vec<(String, usize)> = Vec::new();
+        for n in &self.vault.notes {
+            for t in tags(&n.text) {
+                match all.iter_mut().find(|(x, _)| *x == t) {
+                    Some(e) => e.1 += 1,
+                    None => all.push((t, 1)),
+                }
+            }
+        }
+        all.sort();
+        egui::ScrollArea::vertical().id_salt("tags").auto_shrink([false, false]).show(ui, |ui| {
+            for (t, c) in &all {
+                let on = self.tag_filter.as_deref() == Some(t.as_str());
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(on, format!("#{t}")).clicked() {
+                        self.tag_filter = if on { None } else { Some(t.clone()) };
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(c.to_string()).small().color(MUTED)));
+                });
+                if on {
+                    for (i, n) in self.vault.notes.iter().enumerate() {
+                        if tags(&n.text).contains(t) && tree_row(ui, 1, n.title(), self.current == Some(i), TEXT).clicked() {
+                            *open = Some((i, false));
+                        }
+                    }
+                }
+            }
+            if all.is_empty() {
+                ui.label(RichText::new("No tags found.").color(MUTED));
+            }
+        });
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let mut activate = None;
+        let mut close = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add_space(6.0);
+            for (k, t) in self.tabs.iter().enumerate() {
+                let title = match t {
+                    Tab::Empty => "New tab".to_string(),
+                    Tab::Graph => "Graph view".to_string(),
+                    Tab::Note(n) => n.rsplit('/').next().unwrap_or(n).to_string(),
+                };
+                let on = k == self.active;
+                let w = 180.0_f32.min((ui.available_width() - 40.0).max(80.0));
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), egui::Sense::click());
+                let fill = if on { BG } else if resp.hovered() { HOVER } else { Color32::TRANSPARENT };
+                ui.painter().rect_filled(rect.shrink2(Vec2::new(0.0, 0.0)), egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, fill);
+                ui.painter().with_clip_rect(egui::Rect::from_min_max(rect.min, rect.max - Vec2::new(26.0, 0.0))).text(
+                    rect.left_center() + Vec2::new(12.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    title,
+                    egui::FontId::proportional(13.0),
+                    if on { TEXT } else { MUTED },
+                );
+                let x = egui::Rect::from_center_size(rect.right_center() - Vec2::new(14.0, 0.0), Vec2::splat(18.0));
+                let xr = ui.interact(x, egui::Id::unique(("tab-close", k)), egui::Sense::click());
+                if on || resp.hovered() || xr.hovered() {
+                    if xr.hovered() {
+                        ui.painter().rect_filled(x, 3.0, HOVER);
+                    }
+                    ui.painter().text(x.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(15.0), MUTED);
+                }
+                if xr.clicked() || resp.middle_clicked() {
+                    close = Some(k);
+                } else if resp.clicked() {
+                    activate = Some(k);
+                }
+            }
+            if ui.add(egui::Button::new(RichText::new("+").size(18.0).color(MUTED)).frame(false)).on_hover_text("New tab").clicked() {
+                self.tabs.push(Tab::Empty);
+                activate = Some(self.tabs.len() - 1);
+            }
+        });
+        if let Some(k) = close {
+            self.close_tab(k);
+        } else if let Some(k) = activate {
+            self.activate(k);
+        }
+    }
+
+    fn view_header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            let back = self.hist_pos > 0 && self.current.is_some();
+            let fwd = self.hist_pos + 1 < self.history.len();
+            if ui.add_enabled(back, egui::Button::new(RichText::new("←").size(16.0)).frame(false)).on_hover_text("Navigate back").clicked() {
+                self.go_history(-1);
+            }
+            if ui.add_enabled(fwd, egui::Button::new(RichText::new("→").size(16.0)).frame(false)).on_hover_text("Navigate forward").clicked() {
+                self.go_history(1);
+            }
+            let crumb = match (self.tabs.get(self.active), self.current) {
+                (_, Some(i)) => {
+                    let n = &self.vault.notes[i].name;
+                    match n.rsplit_once('/') {
+                        Some((f, t)) => (format!("{} / ", f.replace('/', " / ")), t.to_string()),
+                        None => (String::new(), n.clone()),
+                    }
+                }
+                (Some(Tab::Graph), _) => (String::new(), "Graph view".into()),
+                _ => (String::new(), "New tab".into()),
+            };
+            let width = ui.available_width();
+            ui.allocate_ui_with_layout(Vec2::new(width - 70.0, 24.0), egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(&crumb.0, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(13.0), color: MUTED, ..Default::default() });
+                job.append(&crumb.1, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(13.0), color: TEXT, ..Default::default() });
+                ui.label(job);
+            });
+            if self.current.is_some() {
+                let (glyph, tip) = if self.editing { ("📖", "Current view: editing. Click to read (Ctrl+E)") } else { ("✏", "Current view: reading. Click to edit (Ctrl+E)") };
+                if ui.add(egui::Button::new(RichText::new(glyph).size(15.0).color(MUTED)).frame(false)).on_hover_text(tip).clicked() {
+                    self.editing = !self.editing;
+                }
+                ui.menu_button(RichText::new("⋯").size(16.0).color(MUTED), |ui| {
+                    if ui.button(RichText::new("🗑  Delete file").color(Color32::from_rgb(230, 100, 100))).clicked() {
+                        self.trash_current();
+                        ui.close();
+                    }
+                });
+            }
+        });
+    }
+
+    fn note_body(&mut self, ui: &mut egui::Ui, i: usize) {
+        // Readable line length: content column is centred and capped like the original's default.
+        let width = 700.0_f32.min(ui.available_width() - 40.0);
+        let pad = ((ui.available_width() - width) / 2.0).max(0.0);
+        egui::ScrollArea::vertical().id_salt(("note", i)).auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    ui.add_space(28.0);
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.rename)
+                            .font(egui::FontId::proportional(30.0))
+                            .frame(egui::Frame::NONE)
+                            .desired_width(width)
+                            .text_color(Color32::WHITE),
+                    );
+                    if r.lost_focus() {
+                        self.rename_current();
+                    }
+                    ui.add_space(10.0);
+                    match self.current {
+                        Some(i) if self.editing => self.editor(ui, i),
+                        Some(i) => self.reader(ui, i),
+                        None => {}
+                    }
+                    ui.add_space(80.0);
+                });
             });
         });
-        ui.separator();
     }
 
     fn editor(&mut self, ui: &mut egui::Ui, i: usize) {
-        egui::ScrollArea::vertical().id_salt("editor").auto_shrink([false, false]).show(ui, |ui| {
-            let r = ui.add(
-                egui::TextEdit::multiline(&mut self.vault.notes[i].text)
-                    .font(egui::TextStyle::Monospace)
-                    .frame(egui::Frame::NONE)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(30)
-                    .lock_focus(true),
-            );
-            if r.changed() {
-                self.dirty_since = Some(Instant::now());
-            }
-        });
+        let r = ui.add(
+            egui::TextEdit::multiline(&mut self.vault.notes[i].text)
+                .font(egui::FontId::proportional(16.0))
+                .frame(egui::Frame::NONE)
+                .desired_width(f32::INFINITY)
+                .desired_rows(24)
+                .lock_focus(true),
+        );
+        if r.changed() {
+            self.dirty_since = Some(Instant::now());
+        }
     }
 
     fn reader(&mut self, ui: &mut egui::Ui, i: usize) {
         let mut clicked: Option<String> = None;
         let mut toggle: Option<usize> = None;
-        egui::ScrollArea::vertical().id_salt("reader").auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_max_width(760.0_f32.min(ui.available_width()));
-            let text = self.vault.notes[i].text.clone();
-            let mut in_code = false;
-            let mut code = String::new();
-            for (ln, line) in text.lines().enumerate() {
-                let t = line.trim_start();
-                if t.starts_with("```") {
-                    if in_code {
-                        egui::Frame::new().fill(BG).inner_margin(8.0).corner_radius(4.0).show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.label(RichText::new(code.trim_end()).monospace());
-                        });
-                        code.clear();
-                    }
-                    in_code = !in_code;
-                    continue;
-                }
+        let text = self.vault.notes[i].text.clone();
+        let mut in_code = false;
+        let mut code = String::new();
+        let body = 16.0;
+        for (ln, raw) in text.lines().enumerate() {
+            let t = raw.trim_start();
+            if t.starts_with("```") {
                 if in_code {
-                    code.push_str(line);
-                    code.push('\n');
-                    continue;
+                    egui::Frame::new().fill(PANEL).inner_margin(10.0).corner_radius(4.0).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(RichText::new(code.trim_end()).monospace().size(14.0));
+                    });
+                    code.clear();
                 }
-                if t.is_empty() {
-                    ui.add_space(6.0);
-                } else if let Some((level, rest)) = heading(t) {
-                    let size = [26.0, 21.0, 18.0, 16.0, 15.0, 14.0][level - 1];
-                    ui.add_space(if level <= 2 { 8.0 } else { 4.0 });
-                    ui.horizontal_wrapped(|ui| inline(ui, rest, size, true, &mut clicked));
-                } else if t == "---" || t == "***" {
-                    ui.separator();
-                } else if let Some(rest) = t.strip_prefix("- [ ] ").or(t.strip_prefix("- [x] ")).or(t.strip_prefix("- [X] ")) {
-                    let mut done = !t.starts_with("- [ ]");
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.checkbox(&mut done, "").changed() {
-                            toggle = Some(ln);
-                        }
-                        inline(ui, rest, 14.0, false, &mut clicked);
-                    });
-                } else if let Some(rest) = t.strip_prefix("- ").or(t.strip_prefix("* ")).or(t.strip_prefix("+ ")) {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("  •").color(ACCENT));
-                        inline(ui, rest, 14.0, false, &mut clicked);
-                    });
-                } else if let Some((num, rest)) = numbered(t) {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(format!("  {num}.")).color(MUTED));
-                        inline(ui, rest, 14.0, false, &mut clicked);
-                    });
-                } else if let Some(rest) = t.strip_prefix('>') {
-                    egui::Frame::new().stroke(Stroke::new(0.0, ACCENT)).inner_margin(egui::Margin { left: 12, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
-                        let r = ui.horizontal_wrapped(|ui| inline(ui, rest.trim_start(), 14.0, false, &mut clicked)).response;
-                        let rect = r.rect;
-                        ui.painter().vline(rect.left() - 8.0, rect.y_range(), Stroke::new(3.0, ACCENT));
-                    });
-                } else {
-                    ui.horizontal_wrapped(|ui| inline(ui, t, 14.0, false, &mut clicked));
-                }
+                in_code = !in_code;
+                continue;
             }
-            if in_code && !code.is_empty() {
-                ui.label(RichText::new(code.trim_end()).monospace());
+            if in_code {
+                code.push_str(raw);
+                code.push('\n');
+                continue;
             }
-            if text.trim().is_empty() {
-                ui.label(RichText::new("This note is empty. Press Edit (Ctrl+E) to write.").color(MUTED));
+            if t.is_empty() {
+                ui.add_space(8.0);
+            } else if let Some((level, rest)) = heading(t) {
+                let size = [26.0, 23.0, 20.0, 18.0, 16.0, 16.0][level - 1];
+                ui.add_space(if level <= 2 { 10.0 } else { 6.0 });
+                ui.horizontal_wrapped(|ui| inline(ui, rest, size, true, &mut clicked));
+            } else if t == "---" || t == "***" {
+                ui.add_space(6.0);
+                line(ui);
+                ui.add_space(6.0);
+            } else if let Some(rest) = t.strip_prefix("- [ ] ").or(t.strip_prefix("- [x] ")).or(t.strip_prefix("- [X] ")) {
+                let mut done = !t.starts_with("- [ ]");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.checkbox(&mut done, "").changed() {
+                        toggle = Some(ln);
+                    }
+                    inline(ui, rest, body, false, &mut clicked);
+                });
+            } else if let Some(rest) = t.strip_prefix("- ").or(t.strip_prefix("* ")).or(t.strip_prefix("+ ")) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("   •  ").size(body).color(MUTED));
+                    inline(ui, rest, body, false, &mut clicked);
+                });
+            } else if let Some((num, rest)) = numbered(t) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("   {num}.  ")).size(body).color(MUTED));
+                    inline(ui, rest, body, false, &mut clicked);
+                });
+            } else if let Some(rest) = t.strip_prefix('>') {
+                egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
+                    let r = ui.horizontal_wrapped(|ui| inline(ui, rest.trim_start(), body, false, &mut clicked)).response;
+                    ui.painter().vline(r.rect.left() - 12.0, r.rect.y_range(), Stroke::new(2.0, ACCENT));
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| inline(ui, t, body, false, &mut clicked));
             }
-        });
+        }
+        if in_code && !code.is_empty() {
+            ui.label(RichText::new(code.trim_end()).monospace());
+        }
+        if text.trim().is_empty() {
+            ui.label(RichText::new("This note is empty. Click ✏ (or Ctrl+E) to write.").color(FAINT));
+        }
         if let Some(ln) = toggle {
             let note = &mut self.vault.notes[i];
             let mut lines: Vec<String> = note.text.lines().map(String::from).collect();
@@ -537,68 +835,129 @@ impl App {
             self.dirty_since = Some(Instant::now());
         }
         if let Some(target) = clicked {
-            self.open_link(&target);
+            let ctrl = ui.input(|i| i.modifiers.command);
+            self.open_link(&target, ctrl);
         }
     }
 
+    fn empty_tab(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.3);
+            for (label, hint) in [("Create new note", "Ctrl+N"), ("Go to file", "Ctrl+O"), ("Open graph view", "Ctrl+G"), ("Close", "Ctrl+W")] {
+                if ui.add(egui::Button::new(RichText::new(format!("{label}  ({hint})")).color(ACCENT).size(15.0)).frame(false)).clicked() {
+                    match label {
+                        "Create new note" => self.new_note(),
+                        "Go to file" => self.switcher = Some(String::new()),
+                        "Open graph view" => self.open_graph(),
+                        _ => {
+                            let a = self.active;
+                            self.close_tab(a);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     fn right_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            for (t, glyph, tip) in [(RightTab::Backlinks, "⇠", "Backlinks"), (RightTab::Outgoing, "↗", "Outgoing links"), (RightTab::Tags, "#", "Tags"), (RightTab::Outline, "≡", "Outline")] {
+                if icon(ui, glyph, tip, self.right == t) {
+                    self.right = t;
+                }
+            }
+        });
+        line(ui);
         let Some(i) = self.current else {
-            ui.label(RichText::new("No note open").color(MUTED));
+            ui.add_space(8.0);
+            ui.label(RichText::new("No file is open.").color(FAINT));
             return;
         };
         let mut open: Option<String> = None;
-        egui::ScrollArea::vertical().id_salt("right").auto_shrink([false, false]).show(ui, |ui| {
-            let back = self.vault.backlinks(i);
-            ui.label(RichText::new(format!("LINKED MENTIONS  {}", back.len())).small().color(MUTED).strong());
-            ui.separator();
-            for j in &back {
-                let n = &self.vault.notes[*j];
-                if ui.link(n.title()).clicked() {
-                    open = Some(n.name.clone());
-                }
-                let title = self.vault.notes[i].title().to_lowercase();
-                if let Some(line) = n.text.lines().find(|l| l.to_lowercase().contains(&format!("[[{title}")) || l.to_lowercase().contains(&self.vault.notes[i].name.to_lowercase())) {
-                    ui.label(RichText::new(truncate(line.trim(), 90)).small().color(MUTED));
-                }
-                ui.add_space(4.0);
-            }
-            if back.is_empty() {
-                ui.label(RichText::new("No notes link here yet.").small().color(MUTED));
-            }
-            ui.add_space(12.0);
-            let out = links(&self.vault.notes[i].text);
-            ui.label(RichText::new(format!("OUTGOING LINKS  {}", out.len())).small().color(MUTED).strong());
-            ui.separator();
-            let mut seen = Vec::new();
-            for l in out {
-                if seen.contains(&l) {
-                    continue;
-                }
-                let exists = self.vault.find(&l).is_some();
-                let text = RichText::new(&l).color(if exists { ACCENT } else { MUTED });
-                if ui.link(text).on_hover_text(if exists { "Open" } else { "Not created yet: click to create" }).clicked() {
-                    open = Some(l.clone());
-                }
-                seen.push(l);
-            }
-            ui.add_space(12.0);
-            let t = tags(&self.vault.notes[i].text);
-            ui.label(RichText::new("TAGS").small().color(MUTED).strong());
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                for tag in &t {
-                    if ui.link(format!("#{tag}")).clicked() {
-                        self.side = Side::Tags;
-                        self.tag_filter = Some(tag.clone());
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("right").auto_shrink([false, false]).show(ui, |ui| match self.right {
+                RightTab::Backlinks => {
+                    let back = self.vault.backlinks(i);
+                    ui.label(RichText::new(format!("Backlinks for {}", self.vault.notes[i].title())).strong());
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("Linked mentions  {}", back.len())).color(MUTED));
+                    for j in &back {
+                        let n = &self.vault.notes[*j];
+                        if ui.link(RichText::new(n.title()).color(TEXT)).clicked() {
+                            open = Some(n.name.clone());
+                        }
+                        let title = self.vault.notes[i].title().to_lowercase();
+                        if let Some(l) = n.text.lines().find(|l| l.to_lowercase().contains(&format!("[[{title}")) || l.to_lowercase().contains(&self.vault.notes[i].name.to_lowercase())) {
+                            egui::Frame::new().fill(BG).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new(truncate(l.trim(), 120)).small().color(MUTED));
+                            });
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if back.is_empty() {
+                        ui.label(RichText::new("No backlinks found.").color(FAINT));
                     }
                 }
-                if t.is_empty() {
-                    ui.label(RichText::new("None").small().color(MUTED));
+                RightTab::Outgoing => {
+                    let out = links(&self.vault.notes[i].text);
+                    ui.label(RichText::new(format!("Outgoing links from {}", self.vault.notes[i].title())).strong());
+                    ui.add_space(6.0);
+                    let mut seen = Vec::new();
+                    for l in out {
+                        if seen.contains(&l) {
+                            continue;
+                        }
+                        let exists = self.vault.find(&l).is_some();
+                        let text = RichText::new(&l).color(if exists { TEXT } else { FAINT });
+                        if ui.link(text).on_hover_text(if exists { "Open" } else { "Not created yet: click to create" }).clicked() {
+                            open = Some(l.clone());
+                        }
+                        seen.push(l);
+                    }
+                    if seen.is_empty() {
+                        ui.label(RichText::new("No links found.").color(FAINT));
+                    }
+                }
+                RightTab::Tags => {
+                    let t = tags(&self.vault.notes[i].text);
+                    ui.label(RichText::new("Tags in this note").strong());
+                    ui.add_space(6.0);
+                    for tag in &t {
+                        if ui.link(RichText::new(format!("#{tag}")).color(ACCENT)).clicked() {
+                            self.side = Side::Tags;
+                            self.tag_filter = Some(tag.clone());
+                        }
+                    }
+                    if t.is_empty() {
+                        ui.label(RichText::new("No tags found.").color(FAINT));
+                    }
+                }
+                RightTab::Outline => {
+                    // shortcut: clicking a heading switches to reading but doesn't scroll to it yet.
+                    let text = self.vault.notes[i].text.clone();
+                    let mut any = false;
+                    for l in text.lines() {
+                        if let Some((level, rest)) = heading(l.trim_start()) {
+                            any = true;
+                            ui.horizontal(|ui| {
+                                ui.add_space((level as f32 - 1.0) * 14.0);
+                                if ui.link(RichText::new(rest).color(TEXT)).clicked() {
+                                    self.editing = false;
+                                }
+                            });
+                        }
+                    }
+                    if !any {
+                        ui.label(RichText::new("No headings found.").color(FAINT));
+                    }
                 }
             });
         });
         if let Some(l) = open {
-            self.open_link(&l);
+            let ctrl = ui.input(|i| i.modifiers.command);
+            self.open_link(&l, ctrl);
         }
     }
 
@@ -607,7 +966,12 @@ impl App {
         let edges = self.vault.edges();
         if self.graph.len() != n {
             // Start nodes on a circle; the force layout below spreads them out.
-            self.graph = (0..n).map(|k| { let a = k as f32 / n.max(1) as f32 * std::f32::consts::TAU; Vec2::new(a.cos(), a.sin()) * 150.0 }).collect();
+            self.graph = (0..n)
+                .map(|k| {
+                    let a = k as f32 / n.max(1) as f32 * std::f32::consts::TAU;
+                    Vec2::new(a.cos(), a.sin()) * 150.0
+                })
+                .collect();
             self.graph_settle = 300;
         }
         if self.graph_settle > 0 {
@@ -615,10 +979,9 @@ impl App {
             layout_step(&mut self.graph, &edges);
             ui.ctx().request_repaint();
         }
-        ui.label(RichText::new(format!("Graph view · {n} notes · {} links · click a note to open it", edges.len())).color(MUTED));
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 6.0, BG);
+        painter.rect_filled(rect, 0.0, BG);
         let center = rect.center().to_vec2();
         let hover = ui.input(|i| i.pointer.hover_pos());
         let pos = |k: usize| (self.graph[k] + center).to_pos2();
@@ -626,22 +989,20 @@ impl App {
         let hovered = hover.and_then(|h| (0..n).find(|&k| pos(k).distance(h) < 6.0 + degree(k) * 1.5 + 4.0));
         for (a, b) in &edges {
             let lit = hovered.is_some_and(|h| h == *a || h == *b);
-            painter.line_segment([pos(*a), pos(*b)], Stroke::new(if lit { 2.0 } else { 1.0 }, if lit { ACCENT } else { Color32::from_gray(80) }));
+            painter.line_segment([pos(*a), pos(*b)], Stroke::new(if lit { 1.5 } else { 1.0 }, if lit { ACCENT } else { Color32::from_gray(70) }));
         }
-        let mut open = None;
         for k in 0..n {
-            let r = 5.0 + degree(k) * 1.5;
+            let r = 4.0 + degree(k) * 1.5;
             let active = self.current == Some(k) || hovered == Some(k);
-            painter.circle_filled(pos(k), r, if active { ACCENT } else { Color32::from_gray(170) });
-            painter.text(pos(k) + Vec2::new(0.0, r + 4.0), egui::Align2::CENTER_TOP, self.vault.notes[k].title(), egui::FontId::proportional(12.0), if active { Color32::WHITE } else { MUTED });
+            painter.circle_filled(pos(k), r, if active { ACCENT } else { Color32::from_gray(160) });
+            painter.text(pos(k) + Vec2::new(0.0, r + 4.0), egui::Align2::CENTER_TOP, self.vault.notes[k].title(), egui::FontId::proportional(12.0), if active { TEXT } else { MUTED });
         }
+        painter.text(rect.left_top() + Vec2::new(12.0, 10.0), egui::Align2::LEFT_TOP, format!("{n} notes · {} links", edges.len()), egui::FontId::proportional(12.0), FAINT);
         if let Some(h) = hovered {
             if ui.input(|i| i.pointer.primary_clicked()) {
-                open = Some(h);
+                // Graph stays open in its tab; the note opens in a new tab unless one already shows it.
+                self.select(Some(h), true);
             }
-        }
-        if open.is_some() {
-            self.select(open);
         }
     }
 
@@ -649,9 +1010,10 @@ impl App {
         let Some(mut q) = self.switcher.take() else { return };
         let mut keep = true;
         let mut pick = None;
-        egui::Window::new("Quick switcher").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 80.0]).fixed_size([420.0, 300.0]).show(ctx, |ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Find or create a note…").desired_width(f32::INFINITY));
+        egui::Window::new("Quick switcher").title_bar(false).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 80.0]).fixed_size([520.0, 300.0]).show(ctx, |ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Find or create a note...").desired_width(f32::INFINITY).font(egui::FontId::proportional(16.0)));
             r.request_focus();
+            line(ui);
             let ql = q.to_lowercase();
             let matches: Vec<usize> = (0..self.vault.notes.len()).filter(|&i| self.vault.notes[i].name.to_lowercase().contains(&ql)).take(12).collect();
             for &i in &matches {
@@ -662,6 +1024,8 @@ impl App {
             if !q.trim().is_empty() && matches.is_empty() {
                 ui.label(RichText::new(format!("Enter to create \"{}\"", q.trim())).color(MUTED));
             }
+            ui.add_space(4.0);
+            ui.label(RichText::new("↵ to open    esc to dismiss").small().color(FAINT));
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !q.trim().is_empty() {
                 pick = Some(matches.first().map(|&i| self.vault.notes[i].name.clone()).unwrap_or_else(|| q.trim().to_string()));
             }
@@ -670,12 +1034,64 @@ impl App {
             }
         });
         if let Some(p) = pick {
-            self.open_link(&p);
+            self.open_link(&p, false);
             keep = false;
         }
         if keep {
             self.switcher = Some(q);
         }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings {
+            return;
+        }
+        let mut open = true;
+        let mut go = false;
+        egui::Window::new("Settings").open(&mut open).collapsible(false).default_size([620.0, 480.0]).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(RichText::new("Vault folder").strong());
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut self.vault_input).desired_width(ui.available_width() - 70.0));
+                go = ui.button("Open").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            });
+            ui.label(RichText::new("Any folder of Markdown files works, including a vault made with the original app.").small().color(MUTED));
+            ui.add_space(10.0);
+            line(ui);
+            let list = plugins::installed(&self.vault.root);
+            ui.label(RichText::new(format!("Community plugins  {}", list.len())).strong());
+            ui.label(
+                RichText::new("These plugins are written in JavaScript for the original app. They are bundled with this build and listed here, but this version can't run them yet.")
+                    .small()
+                    .color(MUTED),
+            );
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().id_salt("plugins").show(ui, |ui| {
+                for p in &list {
+                    egui::Frame::new().fill(BG).inner_margin(8.0).corner_radius(4.0).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&p.name).strong());
+                            ui.label(RichText::new(format!("v{}", p.version)).small().color(MUTED));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(p.source).small().color(FAINT)));
+                        });
+                        if !p.author.is_empty() {
+                            ui.label(RichText::new(format!("By {}", p.author)).small().color(MUTED));
+                        }
+                        if !p.description.is_empty() {
+                            ui.label(RichText::new(&p.description).small());
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                if list.is_empty() {
+                    ui.label(RichText::new("No plugins found next to the app or in this vault.").color(FAINT));
+                }
+            });
+        });
+        if go {
+            self.open_vault(PathBuf::from(self.vault_input.trim()));
+        }
+        self.settings = open;
     }
 
     fn take_screenshot(&mut self, ctx: &egui::Context) {
@@ -720,56 +1136,85 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.sync_current();
         self.shortcuts(&ctx);
-        if self.current.is_some_and(|i| i >= self.vault.notes.len()) {
-            self.current = None;
-        }
+        self.sync_current();
 
-        egui::Panel::left("ribbon").exact_size(46.0).resizable(false).frame(egui::Frame::new().fill(RIBBON)).show(ui, |ui| self.ribbon(ui));
-        egui::Panel::left("sidebar").default_size(250.0).frame(egui::Frame::new().fill(PANEL).inner_margin(8.0)).show(ui, |ui| self.sidebar(ui));
-        egui::Panel::bottom("status").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(10, 3))).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&self.status).small().color(MUTED));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(i) = self.current {
-                        let t = &self.vault.notes[i].text;
-                        let saved = if self.dirty_since.is_some() { "Saving…" } else { "Saved" };
-                        ui.label(RichText::new(format!("{saved}   {} backlinks   {} words   {} characters", self.vault.backlinks(i).len(), t.split_whitespace().count(), t.chars().count())).small().color(MUTED));
-                    }
+        let side_frame = egui::Frame::new().fill(PANEL);
+        egui::Panel::left("ribbon").exact_size(44.0).resizable(false).frame(side_frame.stroke(Stroke::new(1.0, BORDER))).show(ui, |ui| self.ribbon(ui));
+        egui::Panel::left("sidebar").default_size(260.0).frame(side_frame.inner_margin(egui::Margin { left: 4, right: 4, top: 6, bottom: 2 })).show(ui, |ui| self.sidebar(ui));
+        egui::Panel::right("right").default_size(280.0).frame(side_frame.inner_margin(egui::Margin { left: 4, right: 4, top: 6, bottom: 2 })).show(ui, |ui| self.right_panel(ui));
+        egui::Panel::top("tabs").exact_size(38.0).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 0 })).show(ui, |ui| self.tab_bar(ui));
+        egui::Panel::top("header").exact_size(38.0).frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(4, 6))).show(ui, |ui| self.view_header(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ui, |ui| match (self.tabs[self.active].clone(), self.current) {
+            (Tab::Graph, _) => self.graph_view(ui),
+            (_, Some(i)) => self.note_body(ui, i),
+            _ => self.empty_tab(ui),
+        });
+        // Status bar floats at the bottom right, like the original's.
+        if let Some(i) = self.current {
+            let t = &self.vault.notes[i].text;
+            let saved = if self.dirty_since.is_some() { "Saving…" } else { "" };
+            let msg = format!("{saved}   {} backlinks   {} words   {} characters", self.vault.backlinks(i).len(), t.split_whitespace().count(), t.chars().count());
+            egui::Area::new(egui::Id::unique("status")).anchor(egui::Align2::RIGHT_BOTTOM, [0.0, 0.0]).interactable(false).show(&ctx, |ui| {
+                egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, BORDER)).corner_radius(egui::CornerRadius { nw: 6, ..Default::default() }).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+                    ui.label(RichText::new(msg.trim()).size(12.0).color(MUTED));
                 });
             });
-        });
-        if self.view != View::Graph {
-            egui::Panel::right("right").default_size(260.0).frame(egui::Frame::new().fill(PANEL).inner_margin(10.0)).show(ui, |ui| self.right_panel(ui));
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(28, 16))).show(ui, |ui| {
-            if self.view == View::Graph {
-                self.graph_view(ui);
-                return;
-            }
-            match self.current {
-                Some(i) => {
-                    self.note_header(ui, i);
-                    match (self.current, self.view) {
-                        (Some(i), View::Edit) => self.editor(ui, i),
-                        (Some(i), _) => self.reader(ui, i),
-                        _ => {}
-                    }
-                }
-                None => {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(RichText::new("No note open.\nPick one on the left, or press Ctrl+N for a new note.").color(MUTED));
-                    });
-                }
-            }
-        });
+        if !self.status.is_empty() && self.screenshot.is_none() {
+            egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::RIGHT_TOP, [-300.0, 50.0]).interactable(false).show(&ctx, |ui| {
+                ui.label(RichText::new(&self.status).size(12.0).color(FAINT));
+            });
+        }
         self.switcher(&ctx);
+        self.settings_window(&ctx);
         self.take_screenshot(&ctx);
     }
 
     fn on_exit(&mut self) {
         self.flush();
     }
+}
+
+fn icon(ui: &mut egui::Ui, glyph: &str, tip: &str, on: bool) -> bool {
+    let text = RichText::new(glyph).size(16.0).color(if on { TEXT } else { MUTED });
+    let b = egui::Button::new(text).frame(on).fill(if on { HOVER } else { Color32::TRANSPARENT }).min_size(Vec2::splat(28.0));
+    ui.add(b).on_hover_text(tip).clicked()
+}
+
+fn line(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, BORDER));
+}
+
+/// One file-tree row: full-width hover/selected background, indented by depth.
+fn tree_row(ui: &mut egui::Ui, depth: usize, text: &str, selected: bool, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), egui::Sense::click());
+    let fill = if selected { Color32::from_rgb(56, 56, 56) } else if resp.hovered() { HOVER } else { Color32::TRANSPARENT };
+    ui.painter().rect_filled(rect, 4.0, fill);
+    for d in 0..depth {
+        let x = rect.left() + 14.0 + d as f32 * 16.0;
+        ui.painter().vline(x, rect.y_range(), Stroke::new(1.0, BORDER));
+    }
+    ui.painter().text(rect.left_center() + Vec2::new(10.0 + depth as f32 * 16.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(14.0), if selected { Color32::WHITE } else { color });
+    resp
+}
+
+/// Display order for the file tree: folders before files at every level, then by name.
+fn tree_order(v: &Vault) -> Vec<usize> {
+    let key = |name: &str| -> Vec<(u8, String)> {
+        let parts: Vec<&str> = name.split('/').collect();
+        parts.iter().enumerate().map(|(k, p)| (u8::from(k == parts.len() - 1), p.to_lowercase())).collect()
+    };
+    let mut order: Vec<usize> = (0..v.notes.len()).collect();
+    order.sort_by_key(|&i| key(&v.notes[i].name));
+    order
+}
+
+fn ancestors(folder: &str) -> Vec<String> {
+    let parts: Vec<&str> = folder.split('/').collect();
+    (1..=parts.len()).map(|d| parts[..d].join("/")).collect()
 }
 
 /// One step of a simple force layout: nodes repel, links pull, everything drifts to the centre.
@@ -812,7 +1257,11 @@ fn line_start(text: &str, byte: usize) -> usize {
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max { s.to_string() } else { s.chars().take(max).collect::<String>() + "…" }
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect::<String>() + "…"
+    }
 }
 
 /// Inline Markdown: [[links]], **bold**, *italic*, `code` and #tags. Words are separate widgets so lines wrap.
@@ -824,7 +1273,7 @@ fn inline(ui: &mut egui::Ui, text: &str, size: f32, bold: bool, clicked: &mut Op
         for (k, w) in s.split(' ').enumerate() {
             let piece = if k == 0 { w.to_string() } else { format!(" {w}") };
             if !piece.is_empty() {
-                let mut r = RichText::new(piece).size(size).color(Color32::from_gray(220));
+                let mut r = RichText::new(piece).size(size).color(TEXT);
                 if bold {
                     r = r.strong().color(Color32::WHITE);
                 }
@@ -852,7 +1301,7 @@ fn inline(ui: &mut egui::Ui, text: &str, size: f32, bold: bool, clicked: &mut Op
                 word(ui, "#", &|r| r);
                 rest = after;
             } else {
-                ui.label(RichText::new(format!("#{tag}")).size(size).color(ACCENT).background_color(ACCENT.linear_multiply(0.15)));
+                ui.label(RichText::new(format!("#{tag}")).size(size - 1.0).color(ACCENT).background_color(ACCENT.linear_multiply(0.15)));
                 rest = &after[tag.len()..];
             }
             continue;
@@ -875,7 +1324,7 @@ fn inline(ui: &mut egui::Ui, text: &str, size: f32, bold: bool, clicked: &mut Op
             "**" => word(ui, inner, &|r| r.strong().color(Color32::WHITE)),
             "*" => word(ui, inner, &|r| r.italics()),
             _ => {
-                ui.label(RichText::new(inner).size(size - 1.0).monospace().background_color(Color32::from_gray(50)));
+                ui.label(RichText::new(inner).size(size - 2.0).monospace().color(TEXT).background_color(PANEL));
             }
         }
         rest = &after[end + close.len()..];

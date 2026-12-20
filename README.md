@@ -9,6 +9,12 @@ A local Markdown notes app written in Rust with eframe/egui.
 - Full-text search, tag browser, quick switcher and a graph view.
 - Autosaves as you type; deleting moves notes to the vault's `.trash` folder.
 
+- Tabs, back/forward history and a sidebar layout in the style of the standard dark theme.
+
+## Plugins
+
+`plugins/` holds the code of the owner's community plugins for the original app (only `main.js`, `manifest.json`, `styles.css` and any `LICENSE`; no settings or data files). Each plugin keeps its authors' license. This app lists them under Settings → Community plugins, but it can't run JavaScript plugins yet.
+
 Shortcuts: `Ctrl+N` new note, `Ctrl+O` quick switcher, `Ctrl+E` edit/read, `Ctrl+G` graph.
 
 ## Build
