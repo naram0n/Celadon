@@ -26,6 +26,7 @@ fn script(name: &str) -> &'static str {
         "terminal" => "M 4 17 L 10 11 L 4 5 M 12 19 L 20 19",
         "dice" => "R 3 3 21 21 2 D 8 8 1.4 D 12 12 1.4 D 16 16 1.4",
         "ruler" => "M 21.3 15.3 L 21.3 18.7 L 18.7 21.3 L 15.3 21.3 L 2.7 8.7 L 2.7 5.3 L 5.3 2.7 L 8.7 2.7 Z M 14.5 12.5 L 16.5 10.5 M 11.5 9.5 L 13.5 7.5 M 8.5 6.5 L 10.5 4.5 M 17.5 15.5 L 19.5 13.5",
+        "bookmark" => "M 6 3 L 18 3 L 18 21 L 12 17 L 6 21 Z",
         "files" => "M 16 2 L 9 2 A 9 4 2 270 180 L 7 16 A 9 16 2 180 90 L 18 18 A 18 16 2 90 0 L 20 6 Z M 15 2 L 15 7 L 20 7 M 3 7.6 L 3 20.4 A 4.6 20.4 1.6 180 90 L 14.4 22",
         "layout" => "R 3 3 21 21 2 M 3 9 L 21 9 M 9 21 L 9 9",
         "x" => "M 18 6 L 6 18 M 6 6 L 18 18",
@@ -155,18 +156,15 @@ pub fn paint(p: &egui::Painter, rect: Rect, name: &str, color: Color32) {
     flush(&mut path, false);
 }
 
-/// A clickable square icon button with hover background and tooltip.
-pub fn button(ui: &mut egui::Ui, name: &str, tip: &str, size: f32, color: Color32, hover_bg: Color32, on: bool) -> egui::Response {
+/// A clickable square icon button with a hover background. `label` is what screen readers announce.
+pub fn button(ui: &mut egui::Ui, name: &str, label: &str, size: f32, color: Color32, hover_bg: Color32, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     if on || resp.hovered() {
         ui.painter().rect_filled(rect, 4.0, hover_bg);
     }
     paint(ui.painter(), rect.shrink(size * 0.22), name, color);
-    if tip.is_empty() || crate::hide_tooltips() {
-        resp
-    } else {
-        resp.on_hover_text(tip)
-    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp
 }
 
 #[cfg(test)]

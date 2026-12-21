@@ -16,18 +16,18 @@ the owner (4K monitor at 150 % scaling; sizes below are in unscaled pixels). The
 | Tab width | 200 |
 | Explorer rows: folder / note | 33 / 41 with separator |
 | Note title / text | 26 bold / 16, line height 24 |
+| Line below the title | 2 thick, 16 under the title, 24 above the text |
 | Sidebar width | 490 of 2560 (built as 19 % of the window, 280 to 490) |
 
-Ribbon order: theme, command palette, random note, readable line length, templates, workspaces (vault `workspace.json`,
-`left-ribbon`, and the picture).
+Ribbon order: theme, command palette, random note, readable line length (vault `workspace.json`, `left-ribbon`, and the
+picture; templates and workspaces were removed at the owner's request).
 
 ## Mobile Explorer (`mobile-explorer/main.js`)
 
 - Folders first, then by name (`getSortedChildren`).
 - Count on a folder: its direct children, every file type (`renderFolderItem`).
-- Subtitle "15 folders, 10 notes" (`renderHeader`); Recents covers all files, newest first (`getAllVaultFiles`).
+- Subtitle "15 folders, 10 notes" (`renderHeader`). The owner asked for bookmarks in place of Recents.
 - Dates: time today, "Yesterday", weekday under 7 days, else "Dec 3" (`formatDate`).
-- Recents groups: Today, Yesterday, Previous 7 Days, Previous 30 Days, month, year (`groupByTimePeriod`).
 - Revealed row stays lit 1000 ms (`renderFolderInto`).
 - The search box is an addition the owner asked for.
 
@@ -53,14 +53,13 @@ Ribbon order: theme, command palette, random note, readable line length, templat
 
 ## Other plugins
 
-- Bionic Reading: 1 letter bold in words of 1 to 3, 2 in words of 4, else half rounded up (level 3: 0.2 + 3 x 0.1).
+- Bionic Reading: 1 letter bold in words of 1 to 3, 2 in words of 4, else a share rounded up: 0.2 + 0.1 x fixation strength (3 by default, so half).
 - Custom Note Width: 50 % default; per-note widths are read from the vault.
 - Editing Toolbar: button list and order, font color `#c0504d`, background `#ff4d4f` (vault settings).
-- Templates: date format MM-DD-YYYY (vault settings).
 
 ## Estimated
 
-- Hider: the vault has no saved Hider settings. Scroll bars and tooltips start hidden; everything can be switched.
+- Scrolling: 120 pixels per wheel step, adjustable in Settings. Scroll bar 9 wide.
 - Warframe builds: text layout of our own; the plugin adds pictures from the game's wiki.
 - Thumbnails: a placeholder card instead of the video's picture.
 - Light mode colors.

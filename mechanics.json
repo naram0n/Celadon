@@ -14,7 +14,6 @@
     {"name": "default note width", "group": "editor", "value": 50, "unit": "%", "source": "custom-note-width settings"},
     {"name": "font color button", "group": "editor", "value": "#c0504d", "source": "editing-toolbar settings, cMenuFontColor"},
     {"name": "background color button", "group": "editor", "value": "#ff4d4f", "source": "editing-toolbar settings, cMenuBackgroundColor"},
-    {"name": "template date format", "group": "editor", "value": "MM-DD-YYYY", "source": "templates settings"},
     {"name": "bionic share of long words", "group": "reading", "value": 0.5, "source": "bionic-reading/main.js, fixation level 3"},
     {"name": "graph area width", "group": "graphs", "value": 1702.8, "unit": "units", "source": "obsidian-graphs/main.js W"},
     {"name": "graph area height", "group": "graphs", "value": 1290, "unit": "units", "source": "obsidian-graphs/main.js H"},
@@ -24,7 +23,7 @@
     {"name": "sankey flow opacity", "group": "graphs", "value": 0.45, "source": "obsidian-graphs/main.js DEFAULT_SETTINGS"},
     {"name": "sankey flow curvature", "group": "graphs", "value": 0.1, "source": "obsidian-graphs/main.js DEFAULT_SETTINGS"},
     {"name": "sankey node height share", "group": "graphs", "value": 50, "unit": "%", "source": "obsidian-graphs/main.js SKM_SETTINGS node_h"},
-    {"name": "scroll bars hidden at start", "group": "hider", "value": true, "estimated": true},
-    {"name": "tooltips hidden at start", "group": "hider", "value": true, "estimated": true}
+    {"name": "title divider thickness", "group": "editor", "value": 2, "unit": "px", "source": "picture of the original, measured"},
+    {"name": "wheel step", "group": "editor", "value": 120, "unit": "px", "estimated": true}
   ]
 }

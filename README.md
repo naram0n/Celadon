@@ -2,16 +2,17 @@
 
 A local Markdown notes app written in Rust with eframe/egui. A vault is a plain folder of `.md` files; choose it with the vault name at the bottom left.
 
-- **Explorer**: one folder at a time, Recents, and a search box that looks inside notes. A second tab shows the whole tree.
+- **Explorer**: one folder at a time, bookmarks, a button that reveals the open note, and a search box that looks inside notes.
+- **Reading view you can type in**: click a line and it turns into text; the rest stays formatted. `Ctrl+E` shows the whole note as Markdown.
 - **Editing toolbar** above every note: formatting, headings, text tools, lists, alignment.
 - **Commands**: type `/` while editing, or `Ctrl+P` for the command palette.
 - **Graph blocks**: pie, scale, grid, Venn, nested circles, radar, Sankey and Warframe builds in code blocks.
-- **Hider, Commander, Custom Note Width, Templates** and more under Settings.
+- **Settings** in the original's layout: Editor, Files and links, Appearance, Hotkeys, core and community plugins. Only options that work here are listed.
 - The *Plugin Showcase* note in a new vault shows all of it.
 
 Notes save themselves as you type. Deleting moves a note to the vault's `.trash` folder, and so does the other version when a sync tool changed a note you were editing.
 
-Shortcuts: `Ctrl+N` new note, `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+E` edit/read, `Ctrl+P` commands, `Ctrl+B` bold, `Ctrl+I` italic.
+Shortcuts: `Ctrl+N` new note, `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+E` edit/read, `Ctrl+P` commands, `Ctrl+B` bold, `Ctrl+I` italic, `Ctrl+,` settings. Change them under Settings, Hotkeys.
 
 ## Plugins
 

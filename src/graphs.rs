@@ -2,7 +2,7 @@
 //! graph-venn, graph-nested, graph-radar, radar-chart, sankey, sankeymatic, warframe-build), Color Palette
 //! (`palette`) and Thumbnails (`vid`). Layout numbers come from the plugin's own code; see MECHANICS.md.
 
-use crate::{icons, pal, Pal, ACCENT};
+use crate::{accent, icons, pal, Pal};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 
 /// Graph area in the plugin's mockup units.
@@ -944,7 +944,6 @@ fn palette(ui: &mut egui::Ui, p: &Pal, src: &str) {
             ui.ctx().copy_text(hex.clone());
         }
     }
-    resp.on_hover_text("Click a color to copy its code");
     ui.add_space(4.0);
 }
 
@@ -955,11 +954,11 @@ fn video(ui: &mut egui::Ui, p: &Pal, src: &str) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, w * 9.0 / 16.0 + 28.0), egui::Sense::click());
     let pic = Rect::from_min_size(rect.min, Vec2::new(w, w * 9.0 / 16.0));
     let pa = ui.painter();
-    pa.rect_filled(pic, 8.0, mix(p.panel, ACCENT, 0.25));
+    pa.rect_filled(pic, 8.0, mix(p.panel, accent(), 0.25));
     pa.circle_filled(pic.center(), 30.0, Color32::from_black_alpha(150));
     icons::paint(pa, Rect::from_center_size(pic.center() + Vec2::new(3.0, 0.0), Vec2::splat(30.0)), "play", Color32::WHITE);
     pa.text(Pos2::new(rect.left() + 4.0, pic.bottom() + 14.0), Align2::LEFT_CENTER, if url.is_empty() { "No video link" } else { &url }, FontId::proportional(12.0), p.muted);
-    if resp.on_hover_text("Open the video in your browser").clicked() && !url.is_empty() {
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !url.is_empty() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
     }
     ui.add_space(4.0);

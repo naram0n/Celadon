@@ -16,12 +16,12 @@ pub const COMMANDS: &[Cmd] = &[
     c("app:new-note", "Create new note", "square-pen"),
     c("app:toggle-mode", "Toggle reading view", "book-open"),
     c("app:palette", "Command palette: Open command palette", "terminal"),
+    c("app:bookmark", "Bookmarks: Bookmark or unbookmark current file", "bookmark"),
+    c("app:bookmarks", "Bookmarks: Show bookmarks", "bookmark"),
     c("app:random", "Improved Random Note: Open improved random note", "dice"),
     c("app:readable", "Toggle readable line length", "ruler"),
-    c("app:theme", "Theme Toggle: Toggle light and dark mode", "sun"),
-    c("app:template", "Templates: Insert template", "files"),
-    c("app:workspaces", "Workspaces: Manage workspace layouts", "layout"),
-    c("app:bionic", "Bionic Reading: Toggle bionic reading", "eye-off"),
+    c("app:theme", "Toggle light and dark mode", "sun"),
+    c("app:bionic", "Toggle bionic reading", "eye-off"),
     c("app:reveal", "Reveal active file in navigation", "crosshair"),
     c("app:home", "Home tab: Open new Home tab", "martini"),
     c("app:settings", "Open settings", "settings"),
@@ -84,7 +84,7 @@ pub const COMMANDS: &[Cmd] = &[
     c("ins:sankey", "Sankey Flow: Insert Sankey diagram", "palette"),
     c("ins:warframe-build", "Warframe Build Grid: Insert build", "table"),
     c("ins:palette", "Color Palette: Insert palette", "palette"),
-    c("ins:vid", "Thumbnails: Insert video thumbnail", "play"),
+    c("ins:vid", "Insert video thumbnail", "play"),
     c("ins:callout", "Insert callout", "align-left"),
 ];
 
@@ -96,6 +96,23 @@ pub fn find(id: &str) -> Option<&'static Cmd> {
 pub enum Tool {
     One(&'static str),
     Menu(&'static str, &'static str, &'static [&'static str]),
+}
+
+impl Tool {
+    /// What the settings file calls this button.
+    pub fn id(&self) -> &'static str {
+        match self {
+            Tool::One(id) => id,
+            Tool::Menu(icon, ..) => icon,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Tool::One(id) => find(id).unwrap().name.trim_start_matches("Editing Toolbar: "),
+            Tool::Menu(_, label, _) => label,
+        }
+    }
 }
 
 pub const TOOLBAR: &[Tool] = &[
@@ -337,9 +354,84 @@ fn table_to_list(lines: &[&str]) -> String {
     out.join("\n")
 }
 
+/// Smart lists: what Enter does at character `at` of a list line. Returns the new text and cursor, or None for a plain Enter.
+pub fn next_item(text: &str, at: usize) -> Option<(String, usize)> {
+    let b = byte(text, at);
+    let ls = text[..b].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let le = text[b..].find('\n').map(|i| b + i).unwrap_or(text.len());
+    let line = &text[ls..le];
+    let t = line.trim_start();
+    let rest = strip_list(t);
+    let mark = &t[..t.len() - rest.len()];
+    let indent = &line[..line.len() - t.len()];
+    if mark.is_empty() || b < ls + indent.len() + mark.len() {
+        return None;
+    }
+    if rest.trim().is_empty() {
+        // Enter on an empty item ends the list.
+        return Some((format!("{}{}", &text[..ls], &text[le..]), chars(&text[..ls])));
+    }
+    let next = match mark.trim_end().trim_end_matches('.').parse::<u64>() {
+        Ok(n) => format!("{}. ", n.saturating_add(1)),
+        Err(_) => mark.replace("[x]", "[ ]").replace("[X]", "[ ]"),
+    };
+    let ins = format!("\n{indent}{next}");
+    Some((format!("{}{ins}{}", &text[..b], &text[b..]), at + chars(&ins)))
+}
+
+/// Auto-pairing: what typing `c` over the selection `a..b` does. Returns the new text and selection, or None to type it as usual.
+pub fn pair(c: char, text: &str, a: usize, b: usize, brackets: bool, markdown: bool) -> Option<(String, usize, usize)> {
+    let (ba, bb) = (byte(text, a), byte(text, b));
+    let (before, after) = (&text[..ba], &text[bb..]);
+    let (prev, next) = (before.chars().next_back(), after.chars().next());
+    let is_md = matches!(c, '*' | '_' | '`' | '~' | '=');
+    if (is_md && !markdown) || (!is_md && !brackets) {
+        return None;
+    }
+    // Typing a closing mark that is already there steps over it.
+    if a == b && next == Some(c) && matches!(c, ')' | ']' | '}' | '"' | '\'' | '*' | '_' | '`') {
+        return Some((text.to_string(), a + 1, a + 1));
+    }
+    let close = match c {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '"' | '\'' | '*' | '_' | '`' | '~' | '=' => c,
+        _ => return None,
+    };
+    if a == b {
+        let room = next.is_none_or(|n| n.is_whitespace() || matches!(n, ')' | ']' | '}'));
+        let word = prev.is_some_and(char::is_alphanumeric);
+        let line_start = before.rsplit('\n').next().unwrap_or("").trim().is_empty();
+        // "don't", "* item" and "```" are not pairs; "~" and "=" only wrap selections.
+        if !room || matches!(c, '~' | '=') || (c == close && (word || prev == Some(c))) || (is_md && line_start) {
+            return None;
+        }
+    }
+    Some((format!("{before}{c}{}{close}{after}", &text[ba..bb]), a + 1, b + 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_continue_and_marks_pair() {
+        assert_eq!(next_item("- a", 3), Some(("- a\n- ".into(), 6)));
+        assert_eq!(next_item("  9. é", 6), Some(("  9. é\n  10. ".into(), 13)));
+        assert_eq!(next_item("- [x] a", 7).unwrap().0, "- [x] a\n- [ ] ");
+        assert_eq!(next_item("- a\n- ", 6), Some(("- a\n".into(), 4)));
+        assert_eq!(next_item("plain", 5), None);
+        assert_eq!(next_item("- a", 0), None);
+        let p = |c, t, a, b| pair(c, t, a, b, true, true);
+        assert_eq!(p('(', "", 0, 0), Some(("()".into(), 1, 1)));
+        assert_eq!(p(')', "()", 1, 1), Some(("()".into(), 2, 2)));
+        assert_eq!(p('*', "a word", 2, 6), Some(("a *word*".into(), 3, 7)));
+        assert_eq!(p('\'', "don", 3, 3), None);
+        assert_eq!(p('*', "", 0, 0), None);
+        assert_eq!(p('(', "word", 0, 0), None);
+        assert_eq!(pair('(', "", 0, 0, false, true), None);
+    }
 
     #[test]
     fn wraps_and_unwraps() {

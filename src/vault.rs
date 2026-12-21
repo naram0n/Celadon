@@ -151,9 +151,42 @@ impl Vault {
         Ok(self.resorted(&new_name))
     }
 
-    /// Moves the file to a ".trash" folder inside the vault instead of deleting it.
-    pub fn trash(&mut self, i: usize) -> std::io::Result<()> {
-        fs::rename(&self.notes[i].path, self.trash_path(self.notes[i].title())?)?;
+    /// The notes whose [[links]] point at note `i`, with their text as it should be once `i` is called `new_name`.
+    pub fn link_edits(&self, i: usize, new_name: &str) -> Vec<(String, String)> {
+        let new_name = clean_name(new_name);
+        let title = new_name.rsplit('/').next().unwrap();
+        let old = self.notes[i].title().to_lowercase();
+        // The bare title is enough unless another note has the same one.
+        let unique = !self.notes.iter().enumerate().any(|(k, n)| k != i && n.title().eq_ignore_ascii_case(title));
+        let new = if unique { title } else { &new_name };
+        let mut out = Vec::new();
+        for n in &self.notes {
+            let (mut text, mut rest, mut hit) = (String::new(), n.text.as_str(), false);
+            while let Some(k) = rest.find("[[") {
+                text.push_str(&rest[..k + 2]);
+                rest = &rest[k + 2..];
+                let end = rest.find(['|', '#', ']', '\n']).unwrap_or(rest.len());
+                let target = rest[..end].trim().trim_end_matches(".md");
+                if target.rsplit('/').next().unwrap().to_lowercase() == old && self.find(target) == Some(i) {
+                    text.push_str(new);
+                    rest = &rest[end..];
+                    hit = true;
+                }
+            }
+            if hit {
+                out.push((n.name.clone(), text + rest));
+            }
+        }
+        out
+    }
+
+    /// Moves the file to a ".trash" folder inside the vault, or deletes it when `forever`.
+    pub fn trash(&mut self, i: usize, forever: bool) -> std::io::Result<()> {
+        if forever {
+            fs::remove_file(&self.notes[i].path)?;
+        } else {
+            fs::rename(&self.notes[i].path, self.trash_path(self.notes[i].title())?)?;
+        }
         self.notes.remove(i);
         self.rev += 1;
         Ok(())
@@ -247,7 +280,16 @@ mod tests {
         assert_eq!(v.notes[other].name, "B");
         v.create_folder("", "Empty").unwrap();
         let a = v.rename(v.find("A").unwrap(), "Renamed").unwrap();
-        v.trash(a).unwrap();
+        // Links to a renamed note follow it; a title two notes share is linked by its full name.
+        let l = v.create("L", "[[Renamed]] [[renamed|x]] [[Sub/Deep/B#h]] [[Other]]").unwrap();
+        let a = v.find("Renamed").unwrap_or(a);
+        assert_eq!(v.link_edits(a, "New"), vec![("L".to_string(), "[[New]] [[New|x]] [[Sub/Deep/B#h]] [[Other]]".to_string())]);
+        let deep = v.find("Sub/Deep/B").unwrap();
+        assert_eq!(v.link_edits(deep, "Sub/Deep/Renamed")[0].1, "[[Renamed]] [[renamed|x]] [[Sub/Deep/Renamed#h]] [[Other]]");
+        v.trash(l, true).unwrap();
+        assert!(!dir.join("L.md").exists() && !dir.join(".trash/L.md").exists());
+        let a = v.find("Renamed").unwrap();
+        v.trash(a, false).unwrap();
         let again = Vault::open(dir.clone()).unwrap();
         assert_eq!(again.notes.len(), 2);
         assert!(again.folders.contains(&"Empty".to_string()));

@@ -6,20 +6,23 @@ mod editor;
 mod graphs;
 mod icons;
 mod markdown;
+mod note;
 mod plugins;
 mod sankey;
+mod settings;
 mod showcase;
 mod vault;
 
 use eframe::egui::{self, text::CCursor, text_selection::CCursorRange, Color32, FontFamily, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use settings::{app_dir, in_folders, Page, Settings, F, RIBBON};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use vault::Vault;
 
-pub const ACCENT: Color32 = Color32::from_rgb(138, 92, 245);
+pub const DEFAULT_ACCENT: [u8; 3] = [138, 92, 245];
 const SCREENSHOT_FRAMES: u64 = 120;
 
 /// Theme colors of the original's default theme (the person's vault uses no custom theme).
@@ -35,7 +38,12 @@ pub struct Pal {
 }
 
 static LIGHT: AtomicBool = AtomicBool::new(false);
-static NO_TIPS: AtomicBool = AtomicBool::new(false);
+static ACCENT: AtomicU32 = AtomicU32::new(0);
+
+pub fn accent() -> Color32 {
+    let [_, r, g, b] = ACCENT.load(Ordering::Relaxed).to_be_bytes();
+    Color32::from_rgb(r, g, b)
+}
 
 pub fn pal() -> Pal {
     if LIGHT.load(Ordering::Relaxed) {
@@ -43,14 +51,6 @@ pub fn pal() -> Pal {
     } else {
         Pal { bg: Color32::from_gray(28), panel: Color32::from_gray(40), border: Color32::from_gray(54), hover: Color32::from_gray(52), text: Color32::from_gray(218), muted: Color32::from_gray(153), faint: Color32::from_gray(102) }
     }
-}
-
-pub fn hide_tooltips() -> bool {
-    NO_TIPS.load(Ordering::Relaxed)
-}
-
-fn tip(r: egui::Response, text: &str) -> egui::Response {
-    if hide_tooltips() { r } else { r.on_hover_text(text) }
 }
 
 fn main() -> eframe::Result {
@@ -108,7 +108,7 @@ fn fonts(ctx: &egui::Context) {
     ctx.set_fonts(defs);
 }
 
-fn style(ctx: &egui::Context, hide_scroll: bool) {
+fn style(ctx: &egui::Context) {
     let p = pal();
     let mut v = if LIGHT.load(Ordering::Relaxed) { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.panel_fill = p.panel;
@@ -116,11 +116,14 @@ fn style(ctx: &egui::Context, hide_scroll: bool) {
     v.window_stroke = Stroke::new(1.0, p.border);
     v.extreme_bg_color = p.bg;
     v.override_text_color = Some(p.text);
-    v.selection.bg_fill = ACCENT.linear_multiply(0.45);
-    v.hyperlink_color = ACCENT;
+    v.selection.bg_fill = accent().linear_multiply(0.45);
+    v.hyperlink_color = accent();
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
     v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    v.widgets.inactive.bg_fill = p.hover;
+    // Scroll bar handles and slider rails.
+    v.widgets.inactive.bg_fill = if v.dark_mode { Color32::from_gray(76) } else { Color32::from_gray(196) };
+    v.widgets.hovered.bg_fill = p.faint;
+    v.widgets.active.bg_fill = p.muted;
     v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_stroke = Stroke::NONE;
     v.widgets.active.weak_bg_fill = p.hover;
@@ -130,128 +133,18 @@ fn style(ctx: &egui::Context, hide_scroll: bool) {
         s.spacing.button_padding = Vec2::new(6.0, 3.0);
         s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
         s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.0));
-        let mut sc = egui::style::ScrollStyle::floating();
-        if hide_scroll {
-            sc.bar_width = 0.0;
-            sc.floating_width = 0.0;
-            sc.floating_allocated_width = 0.0;
-        }
+        // Always there and wide enough to grab, like the original's.
+        let mut sc = egui::style::ScrollStyle::solid();
+        sc.bar_width = 9.0;
+        sc.handle_min_length = 36.0;
+        sc.bar_inner_margin = 2.0;
+        sc.bar_outer_margin = 1.0;
         s.spacing.scroll = sc;
     });
 }
 
 fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
-}
-
-// ---------------------------------------------------------------- settings (kept in the app's own folder, never in the vault)
-
-/// Hider plugin switches: (key, label).
-const HIDER: [(&str, &str); 8] = [
-    ("tabs", "Hide tab bar"),
-    ("status", "Hide status bar"),
-    ("vault", "Hide vault name"),
-    ("scroll", "Hide scroll bars"),
-    ("tips", "Hide tooltips"),
-    ("explorer-buttons", "Hide file explorer buttons"),
-    ("inline-title", "Hide inline title"),
-    ("sidebar-toggle", "Hide sidebar toggle button"),
-];
-const H_TABS: usize = 0;
-const H_STATUS: usize = 1;
-const H_VAULT: usize = 2;
-const H_SCROLL: usize = 3;
-const H_TIPS: usize = 4;
-const H_EXPLORER: usize = 5;
-const H_TITLE: usize = 6;
-const H_TOGGLE: usize = 7;
-
-/// Ribbon from the person's vault, top to bottom: (command, plugin that adds it).
-const RIBBON: [(&str, &str); 6] = [("app:theme", "theme-toggle"), ("app:palette", "command-palette"), ("app:random", "improved-random-note"), ("app:readable", "cmdr"), ("app:template", "templates"), ("app:workspaces", "workspaces")];
-
-#[derive(Clone)]
-struct Settings {
-    light: bool,
-    readable: bool,
-    bionic: bool,
-    width: f32,
-    widths: Vec<(String, f32)>,
-    disabled: Vec<String>,
-    ribbon_hidden: Vec<String>,
-    template_folder: String,
-    workspaces: Vec<(String, Vec<String>)>,
-    hide: [bool; 8],
-    toolbar: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        // Hider: scroll bars and tooltips hidden by default (estimated: the vault has no Hider settings file).
-        Self { light: false, readable: true, bionic: true, width: 50.0, widths: Vec::new(), disabled: Vec::new(), ribbon_hidden: Vec::new(), template_folder: String::new(), workspaces: Vec::new(), hide: [false, false, false, true, true, false, false, false], toolbar: true }
-    }
-}
-
-fn app_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME")).map(|d| PathBuf::from(d).join("vault-notes"))
-}
-
-impl Settings {
-    fn load() -> Self {
-        let mut s = Self::default();
-        let Some(text) = app_dir().and_then(|d| std::fs::read_to_string(d.join("settings.txt")).ok()) else { return s };
-        let list = |v: &str| v.split('|').filter(|x| !x.is_empty()).map(String::from).collect::<Vec<_>>();
-        for line in text.lines() {
-            let Some((k, v)) = line.split_once('=') else { continue };
-            match k {
-                "light" => s.light = v == "1",
-                "readable" => s.readable = v == "1",
-                "bionic" => s.bionic = v == "1",
-                "toolbar" => s.toolbar = v == "1",
-                "width" => s.width = v.parse().unwrap_or(50.0),
-                "disabled" => s.disabled = list(v),
-                "ribbon_hidden" => s.ribbon_hidden = list(v),
-                "template_folder" => s.template_folder = v.into(),
-                "widths" => s.widths = list(v).iter().filter_map(|e| e.rsplit_once('~').and_then(|(n, w)| Some((n.to_string(), w.parse().ok()?)))).collect(),
-                "workspace" => {
-                    let mut parts = list(v).into_iter();
-                    if let Some(name) = parts.next() {
-                        s.workspaces.push((name, parts.collect()));
-                    }
-                }
-                _ => {
-                    if let Some(i) = k.strip_prefix("hide.").and_then(|h| HIDER.iter().position(|(key, _)| *key == h)) {
-                        s.hide[i] = v == "1";
-                    }
-                }
-            }
-        }
-        s
-    }
-
-    fn save(&self) {
-        let Some(dir) = app_dir() else { return };
-        let b = |x: bool| if x { "1" } else { "0" };
-        let mut out = format!(
-            "light={}\nreadable={}\nbionic={}\ntoolbar={}\nwidth={}\ndisabled={}\nribbon_hidden={}\ntemplate_folder={}\nwidths={}\n",
-            b(self.light),
-            b(self.readable),
-            b(self.bionic),
-            b(self.toolbar),
-            self.width,
-            self.disabled.join("|"),
-            self.ribbon_hidden.join("|"),
-            self.template_folder,
-            self.widths.iter().map(|(n, w)| format!("{n}~{w}")).collect::<Vec<_>>().join("|")
-        );
-        for (i, (k, _)) in HIDER.iter().enumerate() {
-            out += &format!("hide.{k}={}\n", b(self.hide[i]));
-        }
-        for (name, tabs) in &self.workspaces {
-            out += &format!("workspace={name}|{}\n", tabs.join("|"));
-        }
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("settings.txt"), out);
-    }
 }
 
 // ---------------------------------------------------------------- app state
@@ -262,28 +155,11 @@ enum Tab {
     Note(String),
 }
 
-#[derive(PartialEq, Clone, Copy)]
-enum Side {
-    Explorer,
-    Files,
-}
-
-#[derive(PartialEq, Clone, Copy)]
-enum SettingsTab {
-    General,
-    Plugins,
-    Hider,
-    Commander,
-    Toolbar,
-    Width,
-    Templates,
-}
-
-/// Where the explorer is: a folder ("" = vault top) or the Recents list.
+/// Where the explorer is: a folder ("" = vault top) or the bookmarks.
 #[derive(PartialEq, Clone)]
 enum Loc {
     Folder(String),
-    Recents,
+    Bookmarks,
 }
 
 struct Slash {
@@ -303,7 +179,6 @@ struct App {
     active: usize,
     history: Vec<String>,
     hist_pos: usize,
-    side: Side,
     left_open: bool,
     editing: bool,
     loc: Loc,
@@ -311,7 +186,6 @@ struct App {
     fwd: Vec<Loc>,
     highlight: Option<(String, Instant)>,
     search: String,
-    collapsed: Vec<String>,
     home_query: String,
     rename: String,
     vault_input: String,
@@ -319,16 +193,29 @@ struct App {
     dirty_since: Option<Instant>,
     palette: Option<(String, usize)>,
     slash: Option<Slash>,
-    templates: bool,
-    workspaces: Option<String>,
-    settings: Option<SettingsTab>,
+    settings: Option<Page>,
+    /// The command whose new hotkey the settings window is waiting for.
+    capture: Option<&'static str>,
+    hotkey_query: String,
+    confirm_delete: bool,
+    /// Reading view: the piece being typed in, and the note's earlier texts for Ctrl+Z.
+    live: Option<note::Live>,
+    serial: u64,
+    undo: Vec<String>,
+    /// Heights of the reading view's pieces when last drawn, by a hash of what they show.
+    heights: HashMap<u64, f32>,
+    /// For the next frame: start typing in the note; show it from its top.
+    focus_note: bool,
+    to_top: bool,
+    /// Zoom last frame, to notice Ctrl+plus and Ctrl+minus.
+    zoom_seen: f32,
     brush: Option<&'static str>,
     hide_cursor: bool,
     screenshot: Option<PathBuf>,
     frames: u64,
     shot: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
     shot_requested: bool,
-    styled: Option<(bool, bool)>,
+    styled: Option<(bool, [u8; 3])>,
     /// Width of the left sidebar last frame, so the note tabs line up with the note.
     side_w: f32,
     /// From the open vault's own plugin settings.
@@ -374,21 +261,19 @@ impl App {
         let set = if screenshot.is_some() { Settings::default() } else { Settings::load() };
         let mut app = Self {
             vault: Vault { root: root.clone(), notes: Vec::new(), files: Vec::new(), folders: Vec::new(), rev: 0 },
-            set,
             current: None,
             tabs: vec![Tab::Home],
             active: 0,
             history: Vec::new(),
             hist_pos: 0,
-            side: Side::Explorer,
             left_open: true,
-            editing: false,
+            editing: set.open_editing,
+            set,
             loc: Loc::Folder(String::new()),
             back: Vec::new(),
             fwd: Vec::new(),
             highlight: None,
             search: String::new(),
-            collapsed: Vec::new(),
             home_query: String::new(),
             rename: String::new(),
             vault_input: root.display().to_string(),
@@ -396,9 +281,17 @@ impl App {
             dirty_since: None,
             palette: None,
             slash: None,
-            templates: false,
-            workspaces: None,
             settings: None,
+            capture: None,
+            hotkey_query: String::new(),
+            confirm_delete: false,
+            live: None,
+            serial: 0,
+            undo: Vec::new(),
+            heights: HashMap::new(),
+            focus_note: false,
+            to_top: false,
+            zoom_seen: 1.0,
             brush: None,
             hide_cursor: false,
             screenshot,
@@ -413,17 +306,12 @@ impl App {
             hits_for: None,
             slash_off: None,
         };
-        LIGHT.store(app.set.light, Ordering::Relaxed);
         app.open_vault(root);
         app
     }
 
     fn on(&self, plugin: &str) -> bool {
-        matches!(plugin, "command-palette" | "templates" | "workspaces") || (plugins::native(plugin).is_some() && !self.set.disabled.iter().any(|d| d == plugin))
-    }
-
-    fn hidden(&self, h: usize) -> bool {
-        self.on("obsidian-hider") && self.set.hide[h]
+        plugins::native(plugin).is_some() && !self.set.disabled.iter().any(|d| d == plugin)
     }
 
     fn save_settings(&self) {
@@ -485,13 +373,11 @@ impl App {
         self.flush();
         self.active = k;
         self.slash = None;
+        self.live = None;
+        self.undo.clear();
         self.sync_current();
         if let Some(i) = self.current {
             self.vault.refresh(i);
-            // shortcut: reading view lays out the whole note every frame, so huge notes open for editing; draw only visible lines if that matters.
-            if self.vault.notes[i].text.len() > 300_000 {
-                self.editing = true;
-            }
         }
         self.rename = self.current.map(|i| self.vault.notes[i].title().to_string()).unwrap_or_default();
     }
@@ -505,8 +391,15 @@ impl App {
             k
         } else if new_tab {
             self.tabs.insert(self.active + 1, tab);
+            if !self.set.is(F::FocusTabs) {
+                return;
+            }
+            self.editing = self.set.open_editing;
+            self.to_top = true;
             self.active + 1
         } else {
+            // The window remembers how far each note was scrolled; one opened anew starts at its title.
+            self.to_top |= self.tabs[self.active] != tab;
             self.tabs[self.active] = tab;
             self.active
         };
@@ -583,19 +476,24 @@ impl App {
     fn here(&self) -> String {
         match &self.loc {
             Loc::Folder(f) => f.clone(),
-            Loc::Recents => String::new(),
+            Loc::Bookmarks => String::new(),
         }
     }
 
     fn new_note(&mut self) {
         self.flush();
-        let folder = self.here();
+        let folder = match self.set.new_in.as_str() {
+            "vault" => String::new(),
+            "current" => self.current.map(|i| self.vault.notes[i].folder().to_string()).unwrap_or_default(),
+            "folder" => vault::clean_name(&self.set.new_folder).trim_start_matches("Untitled").to_string(),
+            _ => self.here(),
+        };
         let base = if folder.is_empty() { "Untitled".to_string() } else { format!("{folder}/Untitled") };
         let name = self.vault.unused_name(&base);
         match self.vault.create(&name, "") {
             Ok(i) => {
                 self.select(Some(i), false);
-                self.editing = true;
+                self.focus_note = true;
             }
             Err(e) => self.status = format!("Couldn't create note: {e}"),
         }
@@ -605,15 +503,18 @@ impl App {
         let Some(i) = self.current else { return };
         self.flush();
         let name = self.vault.notes[i].name.clone();
-        match self.vault.trash(i) {
+        let path = self.vault.notes[i].path.display().to_string();
+        match self.vault.trash(i, self.set.delete_forever) {
             Ok(()) => {
+                self.set.bookmarks.retain(|b| *b != path);
+                self.save_settings();
                 self.tabs.retain(|t| *t != Tab::Note(name.clone()));
                 if self.tabs.is_empty() {
                     self.tabs.push(Tab::Home);
                 }
                 self.history.retain(|h| *h != name);
                 self.hist_pos = self.history.len().saturating_sub(1);
-                self.status = "Moved to .trash".into();
+                self.status = if self.set.delete_forever { "Deleted" } else { "Moved to .trash" }.into();
                 let a = self.active;
                 self.activate(a);
             }
@@ -632,9 +533,20 @@ impl App {
             return;
         }
         self.flush();
+        let path = self.vault.notes[i].path.display().to_string();
+        let edits = if self.set.is(F::Relink) {
+            (0..self.vault.notes.len()).for_each(|k| self.vault.refresh(k));
+            self.vault.link_edits(i, &new)
+        } else {
+            Vec::new()
+        };
         match self.vault.rename(i, &new) {
             Ok(j) => {
                 let new = self.vault.notes[j].name.clone();
+                let new_path = self.vault.notes[j].path.display().to_string();
+                self.set.bookmarks.iter_mut().filter(|b| **b == path).for_each(|b| *b = new_path.clone());
+                self.set.widths.iter_mut().filter(|w| w.0 == old).for_each(|w| w.0 = new.clone());
+                self.save_settings();
                 for t in self.tabs.iter_mut() {
                     if *t == Tab::Note(old.clone()) {
                         *t = Tab::Note(new.clone());
@@ -645,7 +557,16 @@ impl App {
                         *h = new.clone();
                     }
                 }
-                self.status = "Renamed".into();
+                self.live = None;
+                self.status = if edits.is_empty() { "Renamed".into() } else { format!("Renamed; updated links in {}", plural(edits.len(), "note")) };
+                for (name, text) in edits {
+                    let name = if name == old { &new } else { &name };
+                    let Some(k) = self.vault.notes.iter().position(|n| n.name == *name) else { continue };
+                    self.vault.notes[k].text = text;
+                    if let Err(e) = self.vault.save(k) {
+                        self.status = format!("Renamed, but couldn't update the links in {name}: {e}");
+                    }
+                }
             }
             Err(e) => self.status = format!("Couldn't rename: {e}"),
         }
@@ -654,16 +575,32 @@ impl App {
     }
 
     fn random_note(&mut self) {
-        let n = self.vault.notes.len();
-        if n == 0 {
+        let from: Vec<usize> = (0..self.vault.notes.len()).filter(|&i| Some(i) != self.current && !in_folders(&self.vault.notes[i].name, &self.set.random_skip)).collect();
+        if from.is_empty() {
             return;
         }
-        let seed = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.subsec_nanos() as usize).unwrap_or(0);
-        let mut i = seed % n;
-        if Some(i) == self.current && n > 1 {
-            i = (i + 1) % n;
+        let seed = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| (d.as_nanos() / 100) as usize).unwrap_or(0);
+        self.select(Some(from[seed % from.len()]), self.set.is(F::RandomNewTab));
+    }
+
+    fn bookmarked(&self, i: usize) -> bool {
+        let path = self.vault.notes[i].path.display().to_string();
+        self.set.bookmarks.contains(&path)
+    }
+
+    fn bookmark(&mut self, i: usize) {
+        let path = self.vault.notes[i].path.display().to_string();
+        if self.bookmarked(i) {
+            self.set.bookmarks.retain(|b| *b != path);
+        } else {
+            self.set.bookmarks.push(path);
         }
-        self.select(Some(i), false);
+        self.save_settings();
+    }
+
+    /// Bookmarked notes of this vault, in the order they were added.
+    fn bookmarks(&self) -> Vec<usize> {
+        self.set.bookmarks.iter().filter_map(|b| self.vault.notes.iter().position(|n| n.path.display().to_string() == *b)).collect()
     }
 
     fn set_loc(&mut self, l: Loc) {
@@ -679,7 +616,6 @@ impl App {
         if let Some(i) = self.current {
             let n = &self.vault.notes[i];
             let (f, name) = (n.folder().to_string(), n.name.clone());
-            self.side = Side::Explorer;
             self.left_open = true;
             self.search.clear();
             self.set_loc(Loc::Folder(f));
@@ -696,27 +632,40 @@ impl App {
     fn run(&mut self, ctx: &egui::Context, id: &str) {
         match id {
             "app:new-note" => self.new_note(),
-            "app:toggle-mode" => self.editing = !self.editing,
-            "app:palette" => self.palette = Some((String::new(), 0)),
+            "app:toggle-mode" => {
+                self.editing = !self.editing;
+                self.live = None;
+                self.slash = None;
+            }
+            "app:palette" if self.set.is(F::Palette) => self.palette = Some((String::new(), 0)),
+            "app:palette" => self.status = "The command palette is off (Settings, Core plugins)".into(),
+            "app:bookmark" => {
+                if let Some(i) = self.current {
+                    self.bookmark(i);
+                }
+            }
+            "app:bookmarks" => {
+                self.left_open = true;
+                self.search.clear();
+                self.set_loc(Loc::Bookmarks);
+            }
             "app:random" => self.random_note(),
             "app:readable" => {
-                self.set.readable = !self.set.readable;
+                self.set.flip(F::Readable);
                 self.save_settings();
             }
             "app:theme" => {
-                self.set.light = !self.set.light;
-                LIGHT.store(self.set.light, Ordering::Relaxed);
+                self.set.scheme = if LIGHT.load(Ordering::Relaxed) { "dark" } else { "light" }.into();
                 self.save_settings();
             }
-            "app:template" => self.templates = true,
-            "app:workspaces" => self.workspaces = Some(String::new()),
             "app:bionic" => {
-                self.set.bionic = !self.set.bionic;
+                self.set.flip(F::Bionic);
                 self.save_settings();
             }
             "app:reveal" => self.reveal(),
             "app:home" => self.new_tab(),
-            "app:settings" => self.settings = Some(SettingsTab::General),
+            "app:settings" => self.settings = Some(Page::General),
+            "app:delete" if self.set.is(F::Confirm) => self.confirm_delete = self.current.is_some(),
             "app:delete" => self.trash_current(),
             "app:close" => {
                 let a = self.active;
@@ -737,291 +686,20 @@ impl App {
         }
     }
 
-    fn editor_id(&self, i: usize) -> egui::Id {
-        egui::Id::unique(("editor", &self.vault.notes[i].name))
-    }
-
-    /// Apply an edit command to the open note's selection.
-    fn edit(&mut self, ctx: &egui::Context, id: &str) {
-        let Some(i) = self.current else {
-            self.status = "Open a note first".into();
-            return;
-        };
-        let eid = self.editor_id(i);
-        let mut state = egui::text_edit::TextEditState::load(ctx, eid).unwrap_or_default();
-        let len = self.vault.notes[i].text.chars().count();
-        let (a, b) = state.cursor.char_range().map(|r| (r.primary.index.0, r.secondary.index.0)).unwrap_or((len, len));
-        let Some((text, na, nb)) = editor::apply(id, &self.vault.notes[i].text, a.min(len), b.min(len)) else { return };
-        if editor::is_wrap(id) {
-            self.brush = editor::find(id).map(|c| c.id);
-        }
-        self.vault.notes[i].text = text;
-        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(na), CCursor::new(nb))));
-        state.store(ctx, eid);
-        ctx.memory_mut(|m| m.request_focus(eid));
-        self.editing = true;
-        self.dirty_since = Some(Instant::now());
-    }
-
-    fn insert_template(&mut self, ctx: &egui::Context, tpl: usize) {
-        let title = self.current.map(|i| self.vault.notes[i].title().to_string()).unwrap_or_default();
-        let now = chrono::Local::now();
-        let body = self.vault.notes[tpl].text.replace("{{title}}", &title).replace("{{date}}", &now.format("%m-%d-%Y").to_string()).replace("{{time}}", &now.format("%H:%M").to_string());
-        let Some(i) = self.current else { return };
-        let eid = self.editor_id(i);
-        let mut state = egui::text_edit::TextEditState::load(ctx, eid).unwrap_or_default();
-        let text = &self.vault.notes[i].text;
-        let at = state.cursor.char_range().map(|r| r.primary.index.0).unwrap_or(text.chars().count()).min(text.chars().count());
-        let byte = char_byte(text, at);
-        self.vault.notes[i].text.insert_str(byte, &body);
-        let end = at + body.chars().count();
-        state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(end))));
-        state.store(ctx, eid);
-        self.editing = true;
-        self.dirty_since = Some(Instant::now());
-    }
-
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let keys = ctx.input_mut(|i| [egui::Key::N, egui::Key::P, egui::Key::E, egui::Key::W, egui::Key::T, egui::Key::B, egui::Key::I].map(|k| i.consume_key(egui::Modifiers::COMMAND, k)));
-        if keys[0] {
-            self.new_note();
-        }
-        if keys[1] {
-            self.palette = Some((String::new(), 0));
-        }
-        if keys[2] && self.current.is_some() {
-            self.editing = !self.editing;
-        }
-        if keys[3] {
-            let a = self.active;
-            self.close_tab(a);
-        }
-        if keys[4] {
-            self.new_tab();
-        }
-        if keys[5] && self.editing {
-            self.edit(ctx, "bold");
-        }
-        if keys[6] && self.editing {
-            self.edit(ctx, "italic");
-        }
-    }
-
-    // ------------------------------------------------------------ note body
-
-    fn note_body(&mut self, ui: &mut egui::Ui, i: usize) {
-        let p = pal();
-        let avail = ui.available_width();
-        let width = if !self.set.readable {
-            avail - 60.0
-        } else if self.on("custom-note-width") {
-            (avail * self.note_width() / 100.0).clamp(280.0_f32.min(avail - 40.0), avail - 40.0)
-        } else {
-            700.0_f32.min(avail - 40.0)
-        };
-        let pad = ((avail - width) / 2.0).max(0.0);
-        egui::ScrollArea::vertical().id_salt(("note", &self.vault.notes[i].name)).auto_shrink([false, false]).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(pad);
-                ui.vertical(|ui| {
-                    ui.set_width(width);
-                    ui.add_space(24.0);
-                    if !self.hidden(H_TITLE) {
-                        let r = ui.add(egui::TextEdit::singleline(&mut self.rename).font(bold(26.0)).margin(egui::Margin::ZERO).frame(egui::Frame::NONE).desired_width(width).text_color(p.text));
-                        if r.lost_focus() {
-                            self.rename_current();
-                        }
-                        ui.add_space(10.0);
-                    }
-                    if self.editing {
-                        self.editor(ui, i);
-                    } else {
-                        self.reader(ui, i);
-                    }
-                    ui.add_space(80.0);
-                });
-            });
-        });
-    }
-
-    /// Take the typed "/query" out of the note, then run the picked command at that spot.
-    fn accept_slash(&mut self, ctx: &egui::Context, i: usize, k: usize) {
-        let Some(s) = self.slash.take() else { return };
-        let Some(cmd) = find_commands(&s.query).get(k).copied() else { return };
-        let eid = self.editor_id(i);
-        let text = &mut self.vault.notes[i].text;
-        let (ba, bb) = (char_byte(text, s.start), char_byte(text, s.start + s.query.chars().count() + 1));
-        text.replace_range(ba..bb, "");
-        let mut st = egui::text_edit::TextEditState::load(ctx, eid).unwrap_or_default();
-        st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(s.start))));
-        st.store(ctx, eid);
-        ctx.memory_mut(|m| m.request_focus(eid));
-        self.dirty_since = Some(Instant::now());
-        self.run(ctx, cmd.id);
-        ctx.request_repaint();
-    }
-
-    fn editor(&mut self, ui: &mut egui::Ui, i: usize) {
-        let ctx = ui.ctx().clone();
-        let eid = self.editor_id(i);
-        let focused = ctx.memory(|m| m.has_focus(eid));
-        // "/" menu keys go to the menu, not the text.
-        let mut pick: Option<usize> = None;
-        if let Some(s) = &mut self.slash {
-            let (up, down, enter, esc) = ctx.input_mut(|inp| {
-                (inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown), inp.consume_key(egui::Modifiers::NONE, egui::Key::Enter) || inp.consume_key(egui::Modifiers::NONE, egui::Key::Tab), inp.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            });
-            let n = find_commands(&s.query).len();
-            if down && n > 0 {
-                s.sel = (s.sel + 1) % n;
-            }
-            if up && n > 0 {
-                s.sel = (s.sel + n - 1) % n;
-            }
-            if enter && n > 0 {
-                pick = Some(s.sel.min(n - 1));
-            }
-            if esc {
-                self.slash_off = self.slash.take().map(|s| s.start);
-            }
-        }
-        // URL into selection: pasting a link over selected text makes [text](link).
-        if focused && self.on("url-into-selection") {
-            let range = egui::text_edit::TextEditState::load(&ctx, eid).and_then(|s| s.cursor.char_range()).map(|r| (r.primary.index.0.min(r.secondary.index.0), r.primary.index.0.max(r.secondary.index.0)));
-            if let Some((a, b)) = range.filter(|(a, b)| a != b) {
-                let url = ctx.input_mut(|inp| {
-                    let pos = inp.events.iter().position(|e| matches!(e, egui::Event::Paste(s) if s.trim().starts_with("http") && !s.trim().contains(' ')));
-                    pos.map(|k| match inp.events.remove(k) {
-                        egui::Event::Paste(s) => s.trim().to_string(),
-                        _ => String::new(),
-                    })
-                });
-                if let Some(url) = url {
-                    let text = &mut self.vault.notes[i].text;
-                    let (ba, bb) = (char_byte(text, a), char_byte(text, b));
-                    let link = format!("[{}]({url})", &text[ba..bb]);
-                    text.replace_range(ba..bb, &link);
-                    let mut st = egui::text_edit::TextEditState::load(&ctx, eid).unwrap_or_default();
-                    st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(a + link.chars().count()))));
-                    st.store(&ctx, eid);
-                    self.dirty_since = Some(Instant::now());
-                }
-            }
-        }
-        // Cursor Goaway: hide the pointer while typing.
-        if self.on("cursor-goaway") {
-            let (typed, moved) = ctx.input(|inp| (inp.events.iter().any(|e| matches!(e, egui::Event::Text(_))), inp.pointer.delta() != Vec2::ZERO));
-            if typed && focused {
-                self.hide_cursor = true;
-            }
-            if moved {
-                self.hide_cursor = false;
-            }
-        }
-        let selected = egui::text_edit::TextEditState::load(&ctx, eid).and_then(|s| s.cursor.char_range()).filter(|r| r.primary != r.secondary);
-        let mut out = egui::TextEdit::multiline(&mut self.vault.notes[i].text).id(eid).font(FontId::proportional(16.0)).frame(egui::Frame::NONE).desired_width(f32::INFINITY).desired_rows(24).lock_focus(true).show(ui);
-        if out.response.changed() {
-            self.dirty_since = Some(Instant::now());
-        }
-        // Commander: editor right-click menu. A right-click keeps the selection the menu is meant for.
-        if selected.is_some() && ctx.input(|inp| inp.pointer.button_pressed(egui::PointerButton::Secondary)) {
-            out.state.cursor.set_char_range(selected);
-            out.state.clone().store(&ctx, eid);
-        }
-        let mut menu_cmd: Option<&'static str> = None;
-        out.response.response.context_menu(|ui| {
-            for id in ["list-table", "bold", "italic", "table"] {
-                let c = editor::find(id).unwrap();
-                if ui.button(c.name.trim_start_matches("Editing Toolbar: ")).clicked() {
-                    menu_cmd = Some(c.id);
-                    ui.close();
-                }
-            }
-        });
-        if let Some(c) = menu_cmd {
-            self.edit(&ctx, c);
+        if self.capture.is_some() {
             return;
         }
-        // Find a "/query" right before the cursor (at line start or after a space).
-        let cursor = out.cursor_range.filter(|r| r.primary == r.secondary).map(|r| r.primary.index.0);
-        let text = &self.vault.notes[i].text;
-        self.slash = match (cursor, out.response.has_focus()) {
-            (Some(c), true) => {
-                let before: String = text.chars().take(c).collect();
-                let line = before.rsplit('\n').next().unwrap_or("");
-                line.rfind('/').and_then(|k| {
-                    let q = &line[k + 1..];
-                    let ok = (k == 0 || line[..k].ends_with(' ') || line[..k].ends_with('\t')) && !q.contains(' ') && q.chars().count() <= 30;
-                    ok.then(|| {
-                        let start = c - q.chars().count() - 1;
-                        let at = out.galley_pos + out.galley.pos_from_cursor(CCursor::new(c)).left_bottom().to_vec2();
-                        let old = self.slash.as_ref();
-                        let sel = old.filter(|s| s.start == start && s.query == q).map(|s| s.sel).unwrap_or(0);
-                        Slash { start, query: q.to_string(), sel, at, rect: old.map(|s| s.rect).unwrap_or(Rect::NOTHING) }
-                    })
-                })
+        // The ones with more modifiers first: Ctrl+N would otherwise also take Ctrl+Shift+N.
+        let mut keys: Vec<_> = self.set.hotkeys.clone();
+        keys.sort_by_key(|(_, k)| std::cmp::Reverse([k.modifiers.command, k.modifiers.alt, k.modifiers.shift].iter().filter(|m| **m).count()));
+        let hit: Vec<&str> = keys.iter().filter(|(_, k)| ctx.input_mut(|i| i.consume_shortcut(k))).filter_map(|(c, _)| editor::find(c)).map(|c| c.id).collect();
+        for id in hit {
+            // Formatting needs a place in the text.
+            if id.starts_with("app:") || self.editing || self.live.is_some() {
+                self.run(ctx, id);
+                self.sync_current();
             }
-            // Pressing the mouse on the menu takes the focus off the note; the menu must outlive that to be clicked.
-            _ => self.slash.take().filter(|s| ctx.pointer_latest_pos().is_some_and(|q| s.rect.contains(q))),
-        };
-        if self.slash_off.is_some() && self.slash.as_ref().map(|s| s.start) == self.slash_off {
-            self.slash = None;
-        } else {
-            self.slash_off = None;
-        }
-        let Some(s) = &self.slash else { return };
-        let matches = find_commands(&s.query);
-        let p = pal();
-        let mut clicked = pick;
-        let menu = egui::Area::new(egui::Id::unique("slash")).fixed_pos(s.at + Vec2::new(0.0, 4.0)).order(egui::Order::Foreground).show(&ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_width(320.0);
-                if matches.is_empty() {
-                    ui.label(RichText::new("No commands found.").color(p.faint));
-                }
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    for (k, c) in matches.iter().enumerate() {
-                        let r = command_row(ui, c, k == s.sel, &p);
-                        if k == s.sel {
-                            r.scroll_to_me(None);
-                        }
-                        if r.clicked() {
-                            clicked = Some(k);
-                        }
-                    }
-                });
-            });
-        });
-        if let Some(s) = &mut self.slash {
-            s.rect = menu.response.rect;
-        }
-        // Last thing this frame: the text box must be drawn every frame to keep the keyboard, and the command may change which note `i` is.
-        if let Some(k) = clicked {
-            self.accept_slash(&ctx, i, k);
-        }
-    }
-
-    fn reader(&mut self, ui: &mut egui::Ui, i: usize) {
-        let text = self.vault.notes[i].text.clone();
-        let mut clicked: Option<String> = None;
-        let mut toggle: Option<usize> = None;
-        let opts = markdown::Md { size: 16.0, bionic: self.set.bionic && self.on("bionic-reading"), icons: self.on("obsidian-icon-shortcodes"), plugins: true };
-        markdown::render(ui, &text, &opts, &mut clicked, &mut toggle);
-        if text.trim().is_empty() {
-            ui.label(RichText::new("This note is empty. Click the pencil (or Ctrl+E) to write.").color(pal().faint));
-        }
-        if let Some(ln) = toggle {
-            let note = &mut self.vault.notes[i];
-            let mut lines: Vec<String> = note.text.lines().map(String::from).collect();
-            let l = &mut lines[ln];
-            *l = if l.contains("- [ ] ") { l.replacen("- [ ] ", "- [x] ", 1) } else { l.replacen("- [x] ", "- [ ] ", 1).replacen("- [X] ", "- [ ] ", 1) };
-            let trailing = note.text.ends_with('\n');
-            note.text = lines.join("\n") + if trailing { "\n" } else { "" };
-            self.dirty_since = Some(Instant::now());
-        }
-        if let Some(target) = clicked {
-            let ctrl = ui.input(|i| i.modifiers.command);
-            self.open_link(&target, ctrl);
         }
     }
 
@@ -1033,7 +711,7 @@ impl App {
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.18).max(20.0));
             let (r, _) = ui.allocate_exact_size(Vec2::splat(96.0), egui::Sense::hover());
-            icons::paint(ui.painter(), r, "martini", ACCENT);
+            icons::paint(ui.painter(), r, "martini", accent());
             ui.add_space(18.0);
             let w = 520.0_f32.min(ui.available_width() - 40.0);
             egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
@@ -1046,7 +724,7 @@ impl App {
             });
             let q = self.home_query.trim().to_lowercase();
             if !q.is_empty() {
-                let hits: Vec<usize> = (0..self.vault.notes.len()).filter(|&i| self.vault.notes[i].name.to_lowercase().contains(&q)).take(20).collect();
+                let hits: Vec<usize> = (0..self.vault.notes.len()).filter(|&i| self.vault.notes[i].name.to_lowercase().contains(&q)).take(self.set.home_results).collect();
                 ui.add_space(4.0);
                 egui::Frame::new().fill(p.panel).corner_radius(8.0).inner_margin(6.0).show(ui, |ui| {
                     ui.set_width(w);
@@ -1055,7 +733,7 @@ impl App {
                         if ui.add(egui::Button::new(RichText::new(n.title()).color(p.text)).frame(false)).clicked() {
                             open = Some(i);
                         }
-                        if !n.folder().is_empty() {
+                        if self.set.is(F::HomePath) && !n.folder().is_empty() {
                             ui.label(RichText::new(n.folder()).size(11.0).color(p.faint));
                         }
                     }
@@ -1066,6 +744,16 @@ impl App {
                         open = open.or(hits.first().copied());
                     }
                 });
+            }
+            let marks = if q.is_empty() && self.set.is(F::Bookmarks) && self.set.is(F::HomeBookmarks) { self.bookmarks() } else { Vec::new() };
+            if !marks.is_empty() {
+                ui.add_space(10.0);
+                ui.label(RichText::new("Bookmarks").size(12.0).color(p.faint));
+                for i in marks {
+                    if ui.add(egui::Button::new(RichText::new(self.vault.notes[i].title()).color(p.text)).frame(false)).clicked() {
+                        open = Some(i);
+                    }
+                }
             }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
@@ -1142,226 +830,32 @@ impl App {
         }
     }
 
-    fn template_picker(&mut self, ctx: &egui::Context) {
-        if !self.templates {
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(i) = self.current.filter(|_| self.confirm_delete) else {
+            self.confirm_delete = false;
             return;
-        }
+        };
         let p = pal();
-        let mut open = true;
-        let mut pick = None;
-        let folder = self.set.template_folder.trim().trim_matches('/').to_string();
-        let mut new_folder = None;
-        egui::Window::new("Insert template").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 90.0]).fixed_size([440.0, 300.0]).show(ctx, |ui| {
-            if folder.is_empty() {
-                ui.label(RichText::new("Template folder location isn't set.").color(p.text));
-                ui.label(RichText::new("Pick the folder that holds your templates:").color(p.muted));
-                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                    for f in &self.vault.folders {
-                        if ui.button(f).clicked() {
-                            new_folder = Some(f.clone());
-                        }
-                    }
-                });
-                return;
-            }
-            let list: Vec<usize> = (0..self.vault.notes.len()).filter(|&i| self.vault.notes[i].name.starts_with(&format!("{folder}/"))).collect();
-            if list.is_empty() {
-                ui.label(RichText::new(format!("No templates in \"{folder}\".")).color(p.faint));
-            }
-            for i in list {
-                if ui.button(self.vault.notes[i].title()).clicked() {
-                    pick = Some(i);
+        let title = self.vault.notes[i].title().to_string();
+        let mut done = false;
+        let modal = egui::Modal::new(egui::Id::unique("confirm-delete")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new("Delete file").font(bold(18.0)));
+            ui.add_space(8.0);
+            let to = if self.set.delete_forever { "It will be permanently deleted." } else { "It will be moved to the vault's .trash folder." };
+            ui.label(RichText::new(format!("Are you sure you want to delete \"{title}\"? {to}")).color(p.muted));
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                done = ui.add(egui::Button::new("Cancel").fill(p.hover)).clicked();
+                if ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(Color32::from_rgb(200, 50, 60))).clicked() {
+                    self.trash_current();
+                    done = true;
                 }
-            }
-            ui.add_space(6.0);
-            if ui.small_button("Change folder").clicked() {
-                new_folder = Some(String::new());
-            }
-        });
-        if let Some(f) = new_folder {
-            self.set.template_folder = f;
-            self.save_settings();
-        }
-        if let Some(t) = pick {
-            if self.current.is_some() {
-                self.insert_template(ctx, t);
-            } else {
-                self.status = "Open a note first".into();
-            }
-            open = false;
-        }
-        self.templates = open;
-    }
-
-    fn workspace_manager(&mut self, ctx: &egui::Context) {
-        let Some(mut name) = self.workspaces.take() else { return };
-        let p = pal();
-        let mut open = true;
-        let mut load = None;
-        let mut delete = None;
-        let mut save = false;
-        egui::Window::new("Manage workspace layouts").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 90.0]).fixed_size([440.0, 300.0]).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut name).hint_text("Name of workspace layout").desired_width(300.0));
-                save = ui.button("Save").clicked() && !name.trim().is_empty();
-            });
-            line(ui, p.border);
-            if self.set.workspaces.is_empty() {
-                ui.label(RichText::new("No saved layouts. Saving keeps the open tabs.").color(p.faint));
-            }
-            for (k, (n, tabs)) in self.set.workspaces.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new(n).strong()).clicked() {
-                        load = Some(k);
-                    }
-                    ui.label(RichText::new(plural(tabs.len(), "tab")).small().color(p.faint));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::button(ui, "x", "Delete", 20.0, p.muted, p.hover, false).clicked() {
-                            delete = Some(k);
-                        }
-                    });
-                });
-            }
-        });
-        if save {
-            let tabs: Vec<String> = self.tabs.iter().filter_map(|t| if let Tab::Note(n) = t { Some(n.clone()) } else { None }).collect();
-            self.set.workspaces.retain(|w| w.0 != name.trim());
-            self.set.workspaces.push((name.trim().to_string(), tabs));
-            self.save_settings();
-            name.clear();
-        }
-        if let Some(k) = load {
-            let tabs: Vec<Tab> = self.set.workspaces[k].1.iter().filter(|n| self.vault.find(n).is_some()).map(|n| Tab::Note(n.clone())).collect();
-            self.tabs = if tabs.is_empty() { vec![Tab::Home] } else { tabs };
-            self.activate(0);
-            open = false;
-        }
-        if let Some(k) = delete {
-            self.set.workspaces.remove(k);
-            self.save_settings();
-        }
-        if open {
-            self.workspaces = Some(name);
-        }
-    }
-
-    fn settings_window(&mut self, ctx: &egui::Context) {
-        let Some(mut tab) = self.settings else { return };
-        let p = pal();
-        let mut open = true;
-        let mut go = false;
-        let mut changed = false;
-        egui::Window::new("Settings").open(&mut open).collapsible(false).default_size([720.0, 520.0]).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(150.0);
-                    for (t, label) in [(SettingsTab::General, "General"), (SettingsTab::Plugins, "Community plugins"), (SettingsTab::Hider, "Hider"), (SettingsTab::Commander, "Commander"), (SettingsTab::Toolbar, "Editing Toolbar"), (SettingsTab::Width, "Custom Note Width"), (SettingsTab::Templates, "Templates")] {
-                        if ui.selectable_label(tab == t, label).clicked() {
-                            tab = t;
-                        }
-                    }
-                });
-                ui.separator();
-                ui.vertical(|ui| {
-                    egui::ScrollArea::vertical().id_salt("settings").max_height(480.0).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        match tab {
-                            SettingsTab::General => {
-                                ui.label(RichText::new("Vault folder").strong());
-                                ui.horizontal(|ui| {
-                                    let r = ui.add(egui::TextEdit::singleline(&mut self.vault_input).desired_width(ui.available_width() - 70.0));
-                                    go = ui.button("Open").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                                });
-                                ui.label(RichText::new("Any folder of Markdown files works, including a vault made with the original app. Settings stay in this app's own folder.").small().color(p.muted));
-                                ui.add_space(8.0);
-                                changed |= ui.checkbox(&mut self.set.light, "Light mode").changed();
-                                changed |= ui.checkbox(&mut self.set.readable, "Readable line length").changed();
-                                changed |= ui.checkbox(&mut self.set.bionic, "Bionic reading in reading view").changed();
-                            }
-                            SettingsTab::Plugins => {
-                                ui.label(RichText::new("Plugins this app runs natively. Switch one off to turn its feature off.").small().color(p.muted));
-                                ui.add_space(6.0);
-                                for pl in &plugins::installed(&self.vault.root) {
-                                    let native = plugins::native(&pl.id);
-                                    egui::Frame::new().fill(p.bg).inner_margin(8.0).corner_radius(4.0).show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new(&pl.name).strong());
-                                            if !pl.version.is_empty() {
-                                                ui.label(RichText::new(format!("v{}  {}", pl.version, pl.author)).small().color(p.muted));
-                                            }
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if native.is_some() {
-                                                    let mut on = !self.set.disabled.contains(&pl.id);
-                                                    if ui.checkbox(&mut on, "").changed() {
-                                                        self.set.disabled.retain(|d| d != &pl.id);
-                                                        if !on {
-                                                            self.set.disabled.push(pl.id.clone());
-                                                        }
-                                                        changed = true;
-                                                    }
-                                                } else {
-                                                    ui.label(RichText::new("No version for this app yet").small().color(p.faint));
-                                                }
-                                            });
-                                        });
-                                        ui.label(RichText::new(native.unwrap_or(&pl.description)).small().color(if native.is_some() { p.text } else { p.muted }));
-                                    });
-                                    ui.add_space(4.0);
-                                }
-                            }
-                            SettingsTab::Hider => {
-                                if !self.on("obsidian-hider") {
-                                    ui.label(RichText::new("Hider is switched off under Community plugins.").color(p.faint));
-                                }
-                                for (k, (_, label)) in HIDER.iter().enumerate() {
-                                    changed |= ui.checkbox(&mut self.set.hide[k], *label).changed();
-                                }
-                            }
-                            SettingsTab::Commander => {
-                                ui.label(RichText::new("Left ribbon").strong());
-                                for (cmd, _) in RIBBON {
-                                    let c = editor::find(cmd).unwrap();
-                                    let mut shown = !self.set.ribbon_hidden.iter().any(|h| h == cmd);
-                                    if ui.checkbox(&mut shown, c.name).changed() {
-                                        self.set.ribbon_hidden.retain(|h| h != cmd);
-                                        if !shown {
-                                            self.set.ribbon_hidden.push(cmd.to_string());
-                                        }
-                                        changed = true;
-                                    }
-                                }
-                                ui.add_space(8.0);
-                                ui.label(RichText::new("Editor menu").strong());
-                                ui.label(RichText::new("Right-click while editing: List to Table, Bold, Italic, Insert table.").color(p.muted));
-                            }
-                            SettingsTab::Toolbar => {
-                                changed |= ui.checkbox(&mut self.set.toolbar, "Show the toolbar at the top of notes").changed();
-                                ui.label(RichText::new(format!("Font color {}   Background color {}", editor::FONT_COLOR, editor::BG_COLOR)).small().color(p.muted));
-                            }
-                            SettingsTab::Width => {
-                                ui.label("Default note width (% of the editor)");
-                                changed |= ui.add(egui::Slider::new(&mut self.set.width, 10.0..=100.0).suffix("%")).changed();
-                                ui.label(RichText::new(format!("{} with their own width; use the status bar slider to change a note's width.", plural(self.set.widths.len(), "note"))).small().color(p.muted));
-                            }
-                            SettingsTab::Templates => {
-                                ui.label("Template folder location");
-                                changed |= ui.text_edit_singleline(&mut self.set.template_folder).changed();
-                                ui.label(RichText::new("{{title}}, {{date}} (MM-DD-YYYY) and {{time}} are filled in when inserting.").small().color(p.muted));
-                            }
-                        }
-                    });
-                });
             });
         });
-        if changed {
-            LIGHT.store(self.set.light, Ordering::Relaxed);
-            self.save_settings();
+        if done || modal.should_close() {
+            self.confirm_delete = false;
         }
-        if go {
-            self.open_vault(PathBuf::from(self.vault_input.trim()));
-        }
-        self.settings = open.then_some(tab);
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
@@ -1370,13 +864,25 @@ impl App {
         let name = self.vault.notes[i].name.clone();
         let mut w = self.note_width();
         let mut changed = false;
-        egui::Area::new(egui::Id::unique("status")).anchor(egui::Align2::RIGHT_BOTTOM, [0.0, 0.0]).show(ctx, |ui| {
+        let slider = self.on("custom-note-width") && self.set.is(F::WidthSlider) && self.set.is(F::Readable);
+        let mut toggle = false;
+        if !slider && self.dirty_since.is_none() && !self.set.is(F::Words) && !self.set.is(F::ModeStatus) {
+            return;
+        }
+        // Beside the scroll bar, so that can be dragged all the way down.
+        let bar = ctx.global_style().spacing.scroll.allocated_width();
+        egui::Area::new(egui::Id::unique("status")).anchor(egui::Align2::RIGHT_BOTTOM, [-bar, 0.0]).show(ctx, |ui| {
             egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).corner_radius(egui::CornerRadius { nw: 6, ..Default::default() }).inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if self.dirty_since.is_some() {
                         ui.label(RichText::new("Saving…").size(12.0).color(p.faint));
                     }
-                    if self.on("custom-note-width") && self.set.readable {
+                    if self.set.is(F::Words) {
+                        let text = &self.vault.notes[i].text;
+                        ui.label(RichText::new(format!("{}    {}", plural(text.split_whitespace().count(), "word"), plural(text.chars().count(), "character"))).size(12.0).color(p.muted));
+                        ui.add_space(8.0);
+                    }
+                    if slider {
                         ui.spacing_mut().slider_width = 85.0;
                         changed = ui.add(egui::Slider::new(&mut w, 10.0..=100.0).show_value(false)).changed();
                         changed |= ui.add(egui::DragValue::new(&mut w).range(10.0..=100.0).max_decimals(0)).changed();
@@ -1384,12 +890,13 @@ impl App {
                         ui.add_space(8.0);
                     }
                     let (icon, label) = if self.editing { ("pencil-line", "Editing: click to read") } else { ("book-open", "Reading: click to edit") };
-                    if icons::button(ui, icon, label, 24.0, p.muted, p.hover, false).clicked() {
-                        self.editing = !self.editing;
-                    }
+                    toggle = self.set.is(F::ModeStatus) && icons::button(ui, icon, label, 24.0, p.muted, p.hover, false).clicked();
                 });
             });
         });
+        if toggle {
+            self.run(ctx, "app:toggle-mode");
+        }
         if changed {
             self.set.widths.retain(|x| x.0 != name);
             self.set.widths.push((name, w.round()));
@@ -1450,12 +957,35 @@ impl App {
     /// One frame of the whole window (apart from eframe, so tests can run it without one).
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let key = (self.set.light, self.hidden(H_SCROLL));
-        if self.styled != Some(key) {
-            style(&ctx, key.1);
-            self.styled = Some(key);
+        let light = match self.set.scheme.as_str() {
+            "light" => true,
+            "system" => ctx.system_theme() == Some(egui::Theme::Light),
+            _ => false,
+        };
+        if self.styled.is_none() {
+            ctx.set_zoom_factor(self.set.zoom);
+        } else if self.zoom_seen != ctx.zoom_factor() {
+            self.zoom_seen = ctx.zoom_factor();
+            if self.zoom_seen != self.set.zoom {
+                self.set.zoom = self.zoom_seen;
+                self.save_settings();
+            }
         }
-        NO_TIPS.store(self.hidden(H_TIPS), Ordering::Relaxed);
+        if self.styled != Some((light, self.set.accent)) {
+            let [r, g, b] = self.set.accent;
+            ACCENT.store(u32::from_be_bytes([0, r, g, b]), Ordering::Relaxed);
+            LIGHT.store(light, Ordering::Relaxed);
+            // Without this egui swaps in its own look whenever the system changes between light and dark.
+            ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
+            style(&ctx);
+            self.styled = Some((light, self.set.accent));
+        }
+        ctx.options_mut(|o| o.input_options.line_scroll_speed = self.set.scroll);
+        let pinch = ctx.input(|i| i.zoom_delta());
+        if pinch != 1.0 && self.set.is(F::QuickFont) {
+            self.set.font_size = (self.set.font_size * pinch).clamp(10.0, 30.0);
+            self.save_settings();
+        }
         let p = pal();
         self.sync_current();
         self.shortcuts(&ctx);
@@ -1466,31 +996,32 @@ impl App {
 
         let (panel, bg) = (egui::Frame::new().fill(p.panel), egui::Frame::new().fill(p.bg));
         egui::Panel::top("top").exact_size(40.0).frame(panel).show(ui, |ui| self.top_row(ui));
-        egui::Panel::left("ribbon").exact_size(44.0).resizable(false).frame(panel).show(ui, |ui| self.ribbon(ui));
+        if self.set.is(F::Ribbon) {
+            egui::Panel::left("ribbon").exact_size(44.0).resizable(false).frame(panel).show(ui, |ui| self.ribbon(ui));
+        }
         if self.left_open {
             // The original's sidebar takes about a fifth of the window.
             let width = (ctx.content_rect().width() * 0.19).clamp(280.0, 490.0);
             self.side_w = egui::Panel::left("sidebar").default_size(width).min_size(220.0).frame(bg).show(ui, |ui| self.sidebar(ui)).response.rect.width();
         }
-        egui::Panel::top("header").exact_size(38.0).show_separator_line(false).frame(bg).show(ui, |ui| self.view_header(ui));
-        if self.current.is_some() && self.on("editing-toolbar") && self.set.toolbar {
+        if self.set.is(F::TabTitle) {
+            egui::Panel::top("header").exact_size(38.0).show_separator_line(false).frame(bg).show(ui, |ui| self.view_header(ui));
+        }
+        if self.current.is_some() && self.on("editing-toolbar") && self.set.is(F::Toolbar) {
             egui::Panel::top("toolbar").exact_size(38.0).show_separator_line(false).frame(bg).show(ui, |ui| self.toolbar(ui));
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| match self.current {
             Some(i) => self.note_body(ui, i),
             None => self.home(ui),
         });
-        if !self.hidden(H_STATUS) {
-            self.status_bar(&ctx);
-        }
+        self.status_bar(&ctx);
         if !self.status.is_empty() && self.screenshot.is_none() {
             egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::RIGHT_TOP, [-16.0, 90.0]).interactable(false).show(&ctx, |ui| {
                 ui.label(RichText::new(&self.status).size(12.0).color(p.faint));
             });
         }
         self.command_palette(&ctx);
-        self.template_picker(&ctx);
-        self.workspace_manager(&ctx);
+        self.confirm_dialog(&ctx);
         self.settings_window(&ctx);
         self.take_screenshot(&ctx);
     }
@@ -1557,26 +1088,6 @@ fn short_date(t: SystemTime) -> String {
     }
 }
 
-fn full_date(t: SystemTime) -> String {
-    local(t).format("%Y-%m-%d %H:%M").to_string()
-}
-
-/// Recents groups: Today, Yesterday, Previous 7 Days, Previous 30 Days, then month names, then years.
-fn time_group(t: SystemTime) -> String {
-    let d = local(t);
-    let now = chrono::Local::now();
-    let days = (now.date_naive() - d.date_naive()).num_days();
-    let same_year = d.format("%Y").to_string() == now.format("%Y").to_string();
-    match days {
-        i64::MIN..=0 => "Today".into(),
-        1 => "Yesterday".into(),
-        2..=7 => "Previous 7 Days".into(),
-        8..=30 => "Previous 30 Days".into(),
-        _ if same_year => d.format("%B").to_string(),
-        _ => d.format("%Y").to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1607,11 +1118,11 @@ mod tests {
         frame(&mut app, vec![]);
         assert_eq!(app.vault.notes[app.current.unwrap()].name, showcase::SHOWCASE);
 
-        // Typing "/toggle bold" and Enter runs the command.
+        // Typing "/toggle bold" and Enter runs the command. A new note takes the keyboard by itself, in reading view.
         app.new_note();
         let i = app.current.unwrap();
-        ctx.memory_mut(|m| m.request_focus(app.editor_id(i)));
         frame(&mut app, vec![]);
+        assert!(!app.editing && app.live.is_some());
         frame(&mut app, vec![egui::Event::Text("/bold".into())]);
         assert!(app.slash.is_some());
         frame(&mut app, vec![key(egui::Key::Enter)]);
@@ -1619,13 +1130,18 @@ mod tests {
 
         // Escape closes the menu and leaves the text; clicking a row with the mouse works too.
         app.vault.notes[i].text.clear();
+        app.live = None;
+        app.focus_note = true;
+        frame(&mut app, vec![]);
         frame(&mut app, vec![egui::Event::Text("/italic".into())]);
         frame(&mut app, vec![key(egui::Key::Escape)]);
         frame(&mut app, vec![]);
         assert!(app.slash.is_none());
         assert_eq!(app.vault.notes[i].text, "/italic");
-        ctx.memory_mut(|m| m.request_focus(app.editor_id(i)));
         app.vault.notes[i].text.clear();
+        app.live = None;
+        app.focus_note = true;
+        frame(&mut app, vec![]);
         frame(&mut app, vec![]);
         frame(&mut app, vec![egui::Event::Text("/toggle italics".replace(' ', "").into())]);
         frame(&mut app, vec![]);
@@ -1637,6 +1153,10 @@ mod tests {
 
         // A right-click keeps the selection for the menu.
         app.vault.notes[i].text = "- a\n- b".into();
+        app.live = None;
+        app.run(&ctx, "app:toggle-mode");
+        app.focus_note = true;
+        frame(&mut app, vec![]);
         let eid = app.editor_id(i);
         let mut st = egui::text_edit::TextEditState::load(&ctx, eid).unwrap();
         st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(7))));
@@ -1649,29 +1169,154 @@ mod tests {
         app.edit(&ctx, "list-table");
         assert_eq!(app.vault.notes[i].text, "| a |\n| --- |\n| b |");
 
-        // Search finds text inside notes; every dialog, tab and settings page draws.
+        // Reading view: clicking a line and typing changes that line only.
+        let press = |app: &mut App, pos: Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+            frame(app, vec![click(pos, left, true)]);
+            frame(app, vec![click(pos, left, false)]);
+            frame(app, vec![]);
+        };
+        let type_in = |app: &mut App, t: &str| frame(app, vec![egui::Event::Text(t.into())]);
+        app.run(&ctx, "app:toggle-mode");
+        app.set.flip(F::Bionic);
+        app.vault.notes[i].text = "# One\n\ntwo\n- three\n".into();
+        frame(&mut app, vec![]);
+        // Find the line "two" by clicking down the page until its text is the piece being edited.
+        let x = ctx.read_response(title_id()).map(|r| r.rect.left()).unwrap_or(700.0) + 2.0;
+        let mut y = 180.0;
+        loop {
+            press(&mut app, Pos2::new(x, y));
+            if app.live.is_some() && app.piece() == "two" {
+                break;
+            }
+            app.live = None;
+            y += 6.0;
+            assert!(y < 700.0, "no line can be clicked");
+        }
+        type_in(&mut app, "X");
+        assert_eq!(app.vault.notes[i].text, "# One\n\nXtwo\n- three\n");
+        // The empty line above it can be clicked too.
+        app.live = None;
+        frame(&mut app, vec![]);
+        press(&mut app, Pos2::new(x, y - 16.0));
+        assert_eq!(app.piece(), "");
+        frame(&mut app, vec![key(egui::Key::ArrowDown)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.piece(), "Xtwo");
+        // Down goes on to the list item, Enter continues it, Backspace at the start joins lines, Ctrl+Z steps back past the piece.
+        frame(&mut app, vec![key(egui::Key::End)]);
+        frame(&mut app, vec![key(egui::Key::ArrowDown)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.piece(), "- three");
+        frame(&mut app, vec![key(egui::Key::End)]);
+        frame(&mut app, vec![key(egui::Key::Enter)]);
+        type_in(&mut app, "4");
+        assert_eq!(app.vault.notes[i].text, "# One\n\nXtwo\n- three\n- 4\n");
+        frame(&mut app, vec![key(egui::Key::Home)]);
+        frame(&mut app, vec![key(egui::Key::ArrowUp)]);
+        frame(&mut app, vec![key(egui::Key::Home)]);
+        frame(&mut app, vec![key(egui::Key::Backspace)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.vault.notes[i].text, "# One\n\nXtwo- three\n- 4\n");
+        let undo = || egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        for _ in 0..12 {
+            if app.vault.notes[i].text != "# One\n\ntwo\n- three\n" {
+                frame(&mut app, vec![undo()]);
+            }
+        }
+        assert_eq!(app.vault.notes[i].text, "# One\n\ntwo\n- three\n");
+        // Escape goes back to the formatted note; toolbar buttons then type at the end.
+        frame(&mut app, vec![key(egui::Key::Escape)]);
+        assert!(app.live.is_none());
+        app.edit(&ctx, "bold");
+        assert_eq!(app.vault.notes[i].text, "# One\n\ntwo\n- three\n****");
+
+        // A note that was left scrolled down opens at its title again.
+        let long = app.vault.create("Long", &"line\n".repeat(400)).unwrap();
+        app.select(Some(long), false);
+        frame(&mut app, vec![]);
+        assert_eq!(app.rename, "Long");
+        let top = title_y(&ctx);
+        frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(800.0, 500.0))]);
+        for _ in 0..30 {
+            frame(&mut app, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -3.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Wheel }]);
+        }
+        assert!(title_y(&ctx) < top - 300.0, "the wheel barely scrolls: {top} {}", title_y(&ctx));
+        let other = app.vault.find("Ideas");
+        app.select(other, false);
+        frame(&mut app, vec![]);
+        let long = app.vault.find("Long");
+        app.select(long, false);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert_eq!(title_y(&ctx), top);
+
+        // Bookmarks follow a renamed note, links do too when that is on, and deleting asks first.
+        app.set.flip(F::Relink);
+        let l = app.vault.create("Linker", "[[Long]]").unwrap();
+        assert_eq!(app.vault.notes[l].name, "Linker");
+        app.sync_current();
+        app.run(&ctx, "app:bookmark");
+        app.rename = "Longer".into();
+        app.rename_current();
+        assert_eq!(app.vault.notes[app.bookmarks()[0]].name, "Longer");
+        assert_eq!(app.vault.notes[app.vault.find("Linker").unwrap()].text, "[[Longer]]");
+        app.run(&ctx, "app:delete");
+        frame(&mut app, vec![]);
+        assert!(app.confirm_delete && app.vault.find("Longer").is_some());
+        app.confirm_delete = false;
+        app.trash_current();
+        assert!(app.bookmarks().is_empty() && app.vault.find("Longer").is_none());
+
+        // Search finds text inside notes; every dialog, view and settings page draws.
         app.search = "tomatoes".into();
         frame(&mut app, vec![]);
         assert_eq!(app.hits.len(), 1);
         app.search.clear();
-        app.side = Side::Files;
-        for loc in [Loc::Recents, Loc::Folder("Projects".into())] {
-            app.side = if loc == Loc::Recents { Side::Files } else { Side::Explorer };
-            frame(&mut app, vec![]);
-            app.side = Side::Explorer;
+        for loc in [Loc::Bookmarks, Loc::Folder("Projects".into())] {
             app.loc = loc;
             frame(&mut app, vec![]);
         }
-        for tab in [SettingsTab::General, SettingsTab::Plugins, SettingsTab::Hider, SettingsTab::Commander, SettingsTab::Toolbar, SettingsTab::Width, SettingsTab::Templates] {
-            app.settings = Some(tab);
+        for page in [Page::General, Page::Editor, Page::Files, Page::Appearance, Page::Hotkeys, Page::Core, Page::Community, Page::Plugin("custom-note-width"), Page::Plugin("editing-toolbar"), Page::Plugin("home-tab"), Page::Plugin("improved-random-note")] {
+            app.settings = Some(page);
             frame(&mut app, vec![]);
         }
+        // A new hotkey: the next key combination goes to the waiting command.
+        app.settings = Some(Page::Hotkeys);
+        app.capture = Some("app:random");
+        frame(&mut app, vec![egui::Event::Key { key: egui::Key::N, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }]);
+        assert!(app.capture.is_none() && app.set.hotkeys.iter().filter(|h| h.1.logical_key == egui::Key::N).all(|h| h.0 == "app:random"));
+        // The settings window can be dragged by its title.
+        let place = |ctx: &egui::Context| ctx.memory(|m| m.area_rect(egui::Id::unique("settings"))).unwrap();
+        let was = place(&ctx);
+        let grab = was.center_top() + Vec2::new(0.0, 14.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(grab)]);
+        frame(&mut app, vec![click(grab, left, true)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(grab + Vec2::new(60.0, 40.0))]);
+        frame(&mut app, vec![click(grab + Vec2::new(60.0, 40.0), left, false)]);
+        frame(&mut app, vec![]);
+        assert_ne!(place(&ctx).min, was.min);
         app.settings = None;
         for c in editor::COMMANDS {
             app.run(&ctx, c.id);
             frame(&mut app, vec![]);
         }
-        app.set.hide = [true; 8];
-        frame(&mut app, vec![]);
+        // Every on/off setting the other way round.
+        app.select(Some(0), false);
+        for f in settings::FLAGS {
+            app.set.flip(f.0);
+        }
+        for editing in [false, true] {
+            app.editing = editing;
+            frame(&mut app, vec![]);
+        }
+    }
+
+    fn title_id() -> egui::Id {
+        egui::Id::unique("title")
+    }
+
+    fn title_y(ctx: &egui::Context) -> f32 {
+        ctx.read_response(title_id()).unwrap().rect.top()
     }
 }

@@ -3,16 +3,15 @@
 pub const SHOWCASE: &str = "Plugin Showcase";
 
 pub const SAMPLES: &[(&str, &str)] = &[
-    ("Welcome", "This vault is just a folder of **Markdown** files on your computer. Nothing leaves this machine.\n\n## Getting around\n- Browse folders in the **Explorer** on the left; type in its search box to find any note.\n- Link notes with double square brackets, like [[Ideas]] or [[Projects/Garden plan]].\n- Click a link to a note that doesn't exist yet to create it: [[Book notes]].\n- Open [[Plugin Showcase]] to see every plugin working.\n\n## Shortcuts\n- `Ctrl+N` new note\n- `Ctrl+P` command palette\n- `Ctrl+E` switch between editing and reading\n- Type `/` while editing for commands\n- `Ctrl+click` a note to open it in a new tab\n"),
+    ("Welcome", "This vault is just a folder of **Markdown** files on your computer. Nothing leaves this machine.\n\n## Getting around\n- Browse folders in the **Explorer** on the left; type in its search box to find any note.\n- Link notes with double square brackets, like [[Ideas]] or [[Projects/Garden plan]].\n- Click a link to a note that doesn't exist yet to create it: [[Book notes]].\n- Open [[Plugin Showcase]] to see every plugin working.\n\n## Shortcuts\n- `Ctrl+N` new note\n- `Ctrl+P` command palette\n- Click any line to edit it; `Ctrl+E` shows the whole note as Markdown\n- Type `/` while editing for commands\n- `Ctrl+click` a note to open it in a new tab\n"),
     ("Ideas", "A scratchpad for loose thoughts.\n\n- [x] Try writing one note a day\n- [ ] Connect this note to [[Welcome]]\n- [ ] Plan the [[Projects/Garden plan]]\n\n---\n\nRandom thought: small notes that link to each other beat one giant document.\n"),
     ("Projects/Garden plan", "Status: *planning*\n\n## Steps\n1. Measure the beds\n2. Pick seeds from the [[Reading list]]\n3. Water schedule\n\n```\nbed A: tomatoes, basil\nbed B: beans\n```\n\nBack to [[Ideas]].\n"),
     ("Projects/Reading list", "- A book about soil\n- Notes on habits\n\nRelated: [[Ideas]]\n"),
     ("Daily/2026-12-19", "Cleaned up the [[Projects/Garden plan]] and added to [[Ideas]].\n"),
-    ("Templates/Meeting", "# {{title}}\nDate: {{date}} {{time}}\n\n## Notes\n- \n\n## Actions\n- [ ] \n"),
     (SHOWCASE, SHOWCASE_TEXT),
 ];
 
-pub const SHOWCASE_TEXT: &str = r##"Every plugin from your vault, working in this app. Switch to editing (`Ctrl+E`) to see the source of each block.
+pub const SHOWCASE_TEXT: &str = r##"Every plugin from your vault, working in this app. Click any line to edit it, or use the button in a block's corner; `Ctrl+E` shows the whole source.
 
 ## Obsidian Graphs
 ```graph-pie
@@ -148,12 +147,11 @@ Text tools turn a list into a table (also in the right-click menu, from Commande
 Stars :lucide-star: goals :lucide-goal: and ideas :lucide-lightbulb: draw as icons.
 
 ## Also working
-- [x] Mobile Explorer with search, in the left sidebar
-- [x] Theme Toggle, random note, readable line length, templates and workspaces in the ribbon
+- [x] The explorer with search, bookmarks and reveal active file, in the left sidebar
+- [x] Light and dark mode, random note and readable line length in the ribbon
 - [x] Custom Note Width: the slider in the status bar
 - [x] Bionic Reading bolds the start of each word
-- [x] Hider: Settings, then Hider
-- [x] Cursor Goaway, URL into selection, reveal active file, open tab settings
+- [x] URL into selection, open tab settings, and a pointer that hides while you type
 - [ ] Back to [[Welcome]]
 "##;
 

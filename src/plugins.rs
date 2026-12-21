@@ -16,26 +16,21 @@ pub struct Plugin {
 
 /// Plugins this app has its own working version of, and what that version does here. All are on until switched off.
 pub const NATIVE: &[(&str, &str)] = &[
-    ("mobile-explorer", "The drill-down file explorer in the left sidebar, with search built in."),
     ("editing-toolbar", "The toolbar above notes: formatting, headings, text tools, lists and alignment."),
     ("obsidian-graphs", "Pie, scale, grid, Venn, nested circle and radar graphs, Sankey diagrams and Warframe builds in code blocks."),
-    ("cmdr", "Commander: ribbon buttons (readable line length) and the editor right-click menu."),
-    ("theme-toggle", "Ribbon button that switches light and dark mode."),
+    ("cmdr", "The right-click menu while editing: List to Table, Bold, Italic, Insert table."),
     ("home-tab", "New tabs open a Home tab with a search box."),
     ("improved-random-note", "Ribbon button that opens a random note."),
     ("custom-note-width", "Note width slider in the status bar, kept per note."),
-    ("bionic-reading", "Bolds the start of each word in reading view."),
-    ("cursor-goaway", "Hides the mouse pointer while you type."),
     ("url-into-selection", "Pasting a web link over selected text makes a Markdown link."),
-    ("reveal-active-file-button", "Crosshair button in the Files tab that shows where the open note lives."),
     ("open-tab-settings", "No duplicate tabs; new tabs open next to the current one."),
-    ("toggle-readable-line-length", "Command to switch readable line length."),
     ("color-palette", "palette code blocks show color swatches (click to copy)."),
-    ("obsidian-thumbnails", "vid code blocks show a video card that opens the link."),
     ("obsidian-icon-shortcodes", ":lucide-star: style shortcodes draw icons in reading view."),
-    ("custom-sidebar-icons", "Colored folder and note icons in the Files tab, read from the vault's settings."),
-    ("obsidian-hider", "Hides parts of the window: see the Hider tab."),
+    ("custom-sidebar-icons", "Colored folder and note icons in the explorer, read from the vault's settings."),
 ];
+
+/// Plugins whose features are simply part of this app now (and Hider, which is gone), so they are not listed as plugins.
+const BUILT_IN: [&str; 8] = ["mobile-explorer", "theme-toggle", "bionic-reading", "cursor-goaway", "reveal-active-file-button", "toggle-readable-line-length", "obsidian-thumbnails", "obsidian-hider"];
 
 pub fn native(id: &str) -> Option<&'static str> {
     NATIVE.iter().find(|n| n.0 == id).map(|n| n.1)
@@ -51,17 +46,16 @@ fn bundled_dir() -> Option<PathBuf> {
     dev.is_dir().then_some(dev)
 }
 
-/// Every plugin we know of: bundled manifests, ones in the vault, and Hider (not bundled).
+/// Every plugin we know of: bundled manifests and ones in the vault, without those that are built in.
 pub fn installed(vault: &Path) -> Vec<Plugin> {
-    let hider = Plugin { id: "obsidian-hider".into(), name: "Hider".into(), version: String::new(), author: String::new(), description: String::new() };
-    let mut out = vec![hider];
+    let mut out: Vec<Plugin> = Vec::new();
     for dir in [bundled_dir(), Some(vault.join(".obsidian").join("plugins"))] {
         let Some(Ok(entries)) = dir.map(std::fs::read_dir) else { continue };
         for e in entries.flatten() {
             let Some(m) = json(&e.path().join("manifest.json")) else { continue };
             let get = |key: &str| m[key].as_str().unwrap_or("").to_string();
             let id = get("id");
-            if !id.is_empty() && !out.iter().any(|p| p.id == id) {
+            if !id.is_empty() && !BUILT_IN.contains(&id.as_str()) && !out.iter().any(|p| p.id == id) {
                 out.push(Plugin { name: get("name"), version: get("version"), author: get("author"), description: get("description"), id });
             }
         }

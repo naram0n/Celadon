@@ -1,19 +1,21 @@
 //! Reading view: Markdown with wiki-links, tables, callouts, the Editing Toolbar's HTML marks, plugin code blocks,
 //! icon shortcodes (Icon Shortcodes) and Bionic Reading.
 
-use crate::{bold, graphs, icons, line, pal, tip, ACCENT};
+use crate::{accent, bold, graphs, icons, line, pal};
 use eframe::egui::{self, Color32, FontFamily, Rect, RichText, Stroke, Vec2};
+use std::ops::Range;
 
 pub struct Md {
     pub size: f32,
-    pub bionic: bool,
+    /// Share of each long word that Bionic Reading bolds; None = off.
+    pub bionic: Option<f32>,
     pub icons: bool,
     pub plugins: bool,
 }
 
 /// Markdown for small places (Sankey notes): no plugin blocks, no bionic reading.
 pub fn markdown_lines(ui: &mut egui::Ui, text: &str, size: f32) {
-    render(ui, text, &Md { size, bionic: false, icons: true, plugins: false }, &mut None, &mut None);
+    render(ui, text, &Md { size, bionic: None, icons: true, plugins: false }, &mut None, &mut None);
 }
 
 fn heading(t: &str) -> Option<(usize, &str)> {
@@ -24,6 +26,45 @@ fn heading(t: &str) -> Option<(usize, &str)> {
 fn numbered(t: &str) -> Option<(&str, &str)> {
     let (num, rest) = t.split_once(". ")?;
     (!num.is_empty() && num.chars().all(|c| c.is_ascii_digit())).then_some((num, rest))
+}
+
+/// Split a note into the pieces the reading view draws one by one (byte ranges without the final line break): properties, a
+/// code block, table or quote as a whole, else a single line. `front`: `text` is the start of the note. `strict`: lines of
+/// plain text that follow each other form one paragraph.
+pub fn blocks(text: &str, front: bool, strict: bool) -> Vec<Range<usize>> {
+    let mut lines: Vec<Range<usize>> = Vec::new();
+    let mut pos = 0;
+    for l in text.split_inclusive('\n') {
+        lines.push(pos..pos + l.trim_end_matches('\n').trim_end_matches('\r').len());
+        pos += l.len();
+    }
+    let line = |k: usize| text[lines[k].clone()].trim_start();
+    let plain = |t: &str| {
+        let marked = ["```", "|", ">", "- ", "* ", "+ ", "<center>", "<p "].iter().any(|m| t.starts_with(m));
+        !(t.is_empty() || marked || heading(t).is_some() || numbered(t).is_some() || matches!(t, "---" | "***" | "___"))
+    };
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < lines.len() {
+        let t = line(k);
+        let run = |same: &dyn Fn(&str) -> bool| (k + 1..lines.len()).take_while(|&j| same(line(j))).last().unwrap_or(k);
+        let end = if t.starts_with("```") {
+            (k + 1..lines.len()).find(|&j| line(j).starts_with("```")).unwrap_or(lines.len() - 1)
+        } else if front && k == 0 && t.trim_end() == "---" {
+            (1..lines.len()).find(|&j| line(j).trim_end() == "---").unwrap_or(0)
+        } else if t.starts_with('|') {
+            run(&|l| l.starts_with('|'))
+        } else if t.starts_with('>') {
+            run(&|l| l.starts_with('>'))
+        } else if strict && plain(t) {
+            run(&plain)
+        } else {
+            k
+        };
+        out.push(lines[k].start..lines[end].end);
+        k = end + 1;
+    }
+    out
 }
 
 /// Draw `text`; a clicked wiki-link lands in `clicked`, a ticked task's line number in `toggle`.
@@ -113,7 +154,7 @@ pub fn render(ui: &mut egui::Ui, text: &str, o: &Md, clicked: &mut Option<String
                                 ui.horizontal_wrapped(|ui| inline(ui, l, body, false, o, clicked));
                             }
                         });
-                        ui.painter().vline(r.response.rect.left() - 12.0, r.response.rect.y_range(), Stroke::new(2.0, ACCENT));
+                        ui.painter().vline(r.response.rect.left() - 12.0, r.response.rect.y_range(), Stroke::new(2.0, accent()));
                     });
                 }
             }
@@ -400,12 +441,12 @@ fn inline(ui: &mut egui::Ui, text: &str, size: f32, heading: bool, o: &Md, click
                 for word in s.split_inclusive(' ') {
                     let core = word.trim_end();
                     let letters = core.chars().count();
-                    if o.bionic && !heading && !st.bold && letters > 0 && core.chars().any(|c| c.is_alphabetic()) {
-                        // Bionic Reading: 1 letter of 1-3, 2 of 4, else half (fixation level 3) rounded up.
+                    if let Some(share) = o.bionic.filter(|_| !heading && !st.bold && letters > 0 && core.chars().any(|c| c.is_alphabetic())) {
+                        // Bionic Reading: 1 letter of 1-3, 2 of 4, else its share rounded up.
                         let n = match letters {
                             0..=3 => 1,
                             4 => 2,
-                            n => (n as f32 * 0.5).ceil() as usize,
+                            n => (n as f32 * share).ceil() as usize,
                         };
                         let split = core.char_indices().nth(n).map(|(b, _)| b).unwrap_or(core.len());
                         let mut job = egui::text::LayoutJob::default();
@@ -424,19 +465,19 @@ fn inline(ui: &mut egui::Ui, text: &str, size: f32, heading: bool, o: &Md, click
                 ui.label(RichText::new(s).size(size).family(fam(false, true)).color(p.text));
             }
             Piece::Link(target, label) => {
-                let r = ui.add(egui::Label::new(RichText::new(label).size(size).color(ACCENT).underline()).sense(egui::Sense::click()));
-                if tip(r.on_hover_cursor(egui::CursorIcon::PointingHand), &target).clicked() {
+                let r = ui.add(egui::Label::new(RichText::new(label).size(size).color(accent()).underline()).sense(egui::Sense::click()));
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     *clicked = Some(target);
                 }
             }
             Piece::Url(label, url) => {
-                let r = ui.add(egui::Label::new(RichText::new(label).size(size).color(ACCENT).underline()).sense(egui::Sense::click()));
-                if tip(r.on_hover_cursor(egui::CursorIcon::PointingHand), &url).clicked() {
+                let r = ui.add(egui::Label::new(RichText::new(label).size(size).color(accent()).underline()).sense(egui::Sense::click()));
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
                 }
             }
             Piece::Tag(t) => {
-                ui.label(RichText::new(format!("#{t}")).size(size - 1.0).color(ACCENT).background_color(ACCENT.linear_multiply(0.15)));
+                ui.label(RichText::new(format!("#{t}")).size(size - 1.0).color(accent()).background_color(accent().linear_multiply(0.15)));
             }
             Piece::Icon(name) => {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(size + 4.0, size * 1.3), egui::Sense::hover());
@@ -449,6 +490,16 @@ fn inline(ui: &mut egui::Ui, text: &str, size: f32, heading: bool, o: &Md, click
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_split_into_blocks() {
+        let t = "---\ntags: a\n---\none\ntwo\r\n\n```x\n\n---\n```\n| a |\n| b |\n> q\n---\nend\n";
+        let get = |strict| blocks(t, true, strict).into_iter().map(|r| &t[r]).collect::<Vec<_>>();
+        assert_eq!(get(false), ["---\ntags: a\n---", "one", "two", "", "```x\n\n---\n```", "| a |\n| b |", "> q", "---", "end"]);
+        assert_eq!(get(true)[1], "one\ntwo");
+        assert_eq!(blocks("```\nopen", false, false), vec![0..8]);
+        assert!(blocks("", true, false).is_empty());
+    }
 
     #[test]
     fn inline_pieces() {
