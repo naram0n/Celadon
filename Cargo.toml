@@ -1,13 +1,15 @@
 [package]
 name = "vault-notes"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
-description = "A local Markdown notes vault with wiki-links, backlinks, search and a graph view."
+description = "A local Markdown notes vault with a drill-down explorer, editing toolbar, slash commands and graph blocks."
 license = "MIT"
 
 [dependencies]
 eframe = "0.38"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json = "1"
 
 [profile.release]
 opt-level = 3

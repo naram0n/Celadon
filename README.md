@@ -1,21 +1,23 @@
 # Vault Notes
 
-A local Markdown notes app written in Rust with eframe/egui.
+A local Markdown notes app written in Rust with eframe/egui. A vault is a plain folder of `.md` files; choose it with the vault name at the bottom left.
 
-- A vault is a plain folder of `.md` files (default: `Documents/Vault Notes`; change it at the bottom of the sidebar).
-- `[[wiki-links]]` between notes; clicking a link to a missing note creates it.
-- Linked mentions (backlinks), outgoing links and `#tags` for the open note.
-- Edit and Read modes, with clickable task checkboxes.
-- Full-text search, tag browser, quick switcher and a graph view.
-- Autosaves as you type; deleting moves notes to the vault's `.trash` folder.
+- **Explorer**: one folder at a time, Recents, and a search box that looks inside notes. A second tab shows the whole tree.
+- **Editing toolbar** above every note: formatting, headings, text tools, lists, alignment.
+- **Commands**: type `/` while editing, or `Ctrl+P` for the command palette.
+- **Graph blocks**: pie, scale, grid, Venn, nested circles, radar, Sankey and Warframe builds in code blocks.
+- **Hider, Commander, Custom Note Width, Templates** and more under Settings.
+- The *Plugin Showcase* note in a new vault shows all of it.
 
-- Tabs, back/forward history and a sidebar layout in the style of the standard dark theme.
+Notes save themselves as you type. Deleting moves a note to the vault's `.trash` folder, and so does the other version when a sync tool changed a note you were editing.
+
+Shortcuts: `Ctrl+N` new note, `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+E` edit/read, `Ctrl+P` commands, `Ctrl+B` bold, `Ctrl+I` italic.
 
 ## Plugins
 
-`plugins/` holds the code of the owner's community plugins for the original app (only `main.js`, `manifest.json`, `styles.css` and any `LICENSE`; no settings or data files). Each plugin keeps its authors' license. This app lists them under Settings → Community plugins, but it can't run JavaScript plugins yet.
+The plugin features are written in Rust; the app does not run JavaScript. `plugins/` holds the original community plugins for reference and for the names in Settings; each keeps its authors' license. From a vault made with the original app, this app reads (and never changes) the custom sidebar icons and note widths. Its own settings live in `%APPDATA%/vault-notes`.
 
-Shortcuts: `Ctrl+N` new note, `Ctrl+O` quick switcher, `Ctrl+E` edit/read, `Ctrl+G` graph.
+`MECHANICS.md` lists where sizes, colors and formulas come from.
 
 ## Build
 
@@ -24,4 +26,4 @@ cargo build --release
 cargo test
 ```
 
-`vault-notes --screenshot out.png` renders a sample vault, saves a picture and exits.
+`vault-notes --screenshot out.png` draws a sample vault, saves a picture and exits.

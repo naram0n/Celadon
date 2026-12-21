@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "values": [
+    {"name": "background color", "group": "window", "value": "#1c1c1c", "source": "picture of the original, sampled"},
+    {"name": "panel color", "group": "window", "value": "#282828", "source": "picture of the original, sampled"},
+    {"name": "accent color", "group": "window", "value": "#8a5cf5", "source": "picture of the original, sampled"},
+    {"name": "top row height", "group": "window", "value": 40, "unit": "px", "source": "picture of the original, measured"},
+    {"name": "ribbon width", "group": "window", "value": 44, "unit": "px", "source": "picture of the original, measured"},
+    {"name": "tab width", "group": "window", "value": 200, "unit": "px", "source": "picture of the original, measured"},
+    {"name": "folder row height", "group": "explorer", "value": 33, "unit": "px", "source": "picture of the original, measured"},
+    {"name": "note row height", "group": "explorer", "value": 41, "unit": "px", "source": "picture of the original, measured"},
+    {"name": "reveal highlight", "group": "explorer", "value": 1000, "unit": "ms", "source": "mobile-explorer/main.js renderFolderInto"},
+    {"name": "folder count includes all file types", "group": "explorer", "value": true, "source": "mobile-explorer/main.js renderFolderItem"},
+    {"name": "default note width", "group": "editor", "value": 50, "unit": "%", "source": "custom-note-width settings"},
+    {"name": "font color button", "group": "editor", "value": "#c0504d", "source": "editing-toolbar settings, cMenuFontColor"},
+    {"name": "background color button", "group": "editor", "value": "#ff4d4f", "source": "editing-toolbar settings, cMenuBackgroundColor"},
+    {"name": "template date format", "group": "editor", "value": "MM-DD-YYYY", "source": "templates settings"},
+    {"name": "bionic share of long words", "group": "reading", "value": 0.5, "source": "bionic-reading/main.js, fixation level 3"},
+    {"name": "graph area width", "group": "graphs", "value": 1702.8, "unit": "units", "source": "obsidian-graphs/main.js W"},
+    {"name": "graph area height", "group": "graphs", "value": 1290, "unit": "units", "source": "obsidian-graphs/main.js H"},
+    {"name": "pie depth", "group": "graphs", "value": 158.8, "unit": "units", "source": "obsidian-graphs/main.js pie.render"},
+    {"name": "radar radius", "group": "graphs", "value": 450, "unit": "units", "source": "obsidian-graphs/main.js radar.render"},
+    {"name": "venn radius for two sets", "group": "graphs", "value": 363, "unit": "units", "source": "obsidian-graphs/main.js vennShapes"},
+    {"name": "sankey flow opacity", "group": "graphs", "value": 0.45, "source": "obsidian-graphs/main.js DEFAULT_SETTINGS"},
+    {"name": "sankey flow curvature", "group": "graphs", "value": 0.1, "source": "obsidian-graphs/main.js DEFAULT_SETTINGS"},
+    {"name": "sankey node height share", "group": "graphs", "value": 50, "unit": "%", "source": "obsidian-graphs/main.js SKM_SETTINGS node_h"},
+    {"name": "scroll bars hidden at start", "group": "hider", "value": true, "estimated": true},
+    {"name": "tooltips hidden at start", "group": "hider", "value": true, "estimated": true}
+  ]
+}

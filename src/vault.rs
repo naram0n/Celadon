@@ -1,13 +1,16 @@
-//! The vault: a folder of Markdown notes on disk, plus link and tag parsing.
+//! The vault: a folder of Markdown notes on disk.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub struct Note {
     /// Path relative to the vault, without ".md", using "/" (e.g. "Projects/Ideas").
     pub name: String,
     pub path: PathBuf,
     pub text: String,
+    /// The file's date when we last read or wrote it.
+    pub modified: SystemTime,
 }
 
 impl Note {
@@ -15,25 +18,37 @@ impl Note {
     pub fn title(&self) -> &str {
         self.name.rsplit('/').next().unwrap_or(&self.name)
     }
+    /// Folder part of the name ("" at the vault's top level).
+    pub fn folder(&self) -> &str {
+        self.name.rsplit_once('/').map(|(f, _)| f).unwrap_or("")
+    }
 }
 
 pub struct Vault {
     pub root: PathBuf,
     pub notes: Vec<Note>,
+    /// Everything that is not a note (pictures, PDFs...): relative path and date.
+    pub files: Vec<(String, SystemTime)>,
+    /// Every folder (relative, "/"-separated), including empty ones.
+    pub folders: Vec<String>,
+    /// Goes up on every change, so search results know when they are stale.
+    pub rev: u32,
 }
 
 impl Vault {
     pub fn open(root: PathBuf) -> std::io::Result<Self> {
         fs::create_dir_all(&root)?;
-        let mut notes = Vec::new();
-        collect(&root, &root, &mut notes);
-        notes.sort_by_key(|n| n.name.to_lowercase());
-        Ok(Self { root, notes })
+        let mut v = Self { root, notes: Vec::new(), files: Vec::new(), folders: Vec::new(), rev: 0 };
+        let root = v.root.clone();
+        collect(&root, &root, &mut v);
+        v.notes.sort_by_key(|n| n.name.to_lowercase());
+        v.folders.sort_by_key(|f| f.to_lowercase());
+        Ok(v)
     }
 
     /// Find a note by link target: full relative name or bare title, case-insensitive.
     pub fn find(&self, target: &str) -> Option<usize> {
-        let t = target.trim().to_lowercase();
+        let t = target.trim().trim_end_matches(".md").to_lowercase();
         self.notes
             .iter()
             .position(|n| n.name.to_lowercase() == t)
@@ -43,29 +58,87 @@ impl Vault {
     /// Create a note (and its folders) and return its index. Existing notes are never overwritten.
     pub fn create(&mut self, name: &str, text: &str) -> std::io::Result<usize> {
         let name = clean_name(name);
-        if let Some(i) = self.find(&name) {
+        if let Some(i) = self.position(&name) {
             return Ok(i);
         }
         let path = self.root.join(format!("{name}.md"));
+        if path.exists() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a file with that name exists but isn't readable text"));
+        }
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        if !path.exists() {
-            fs::write(&path, text)?;
-        }
-        self.notes.push(Note { name: name.clone(), path, text: text.to_string() });
-        self.notes.sort_by_key(|n| n.name.to_lowercase());
-        Ok(self.find(&name).unwrap())
+        fs::write(&path, text)?;
+        self.add_folders(&name);
+        let modified = disk_time(&path);
+        self.notes.push(Note { name: name.clone(), path, text: text.to_string(), modified });
+        Ok(self.resorted(&name))
     }
 
-    pub fn save(&self, i: usize) -> std::io::Result<()> {
-        fs::write(&self.notes[i].path, &self.notes[i].text)
+    fn position(&self, name: &str) -> Option<usize> {
+        self.notes.iter().position(|n| n.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Sort after a change and say where `name` ended up.
+    fn resorted(&mut self, name: &str) -> usize {
+        self.rev += 1;
+        self.notes.sort_by_key(|n| n.name.to_lowercase());
+        self.position(name).unwrap()
+    }
+
+    pub fn create_folder(&mut self, parent: &str, base: &str) -> std::io::Result<String> {
+        let start = if parent.is_empty() { base.to_string() } else { format!("{parent}/{base}") };
+        let mut name = start.clone();
+        let mut n = 1;
+        while self.root.join(&name).exists() {
+            name = format!("{start} {n}");
+            n += 1;
+        }
+        fs::create_dir_all(self.root.join(&name))?;
+        self.add_folders(&format!("{name}/x"));
+        Ok(name)
+    }
+
+    fn add_folders(&mut self, note: &str) {
+        let parts: Vec<&str> = note.split('/').collect();
+        for d in 1..parts.len() {
+            let f = parts[..d].join("/");
+            if !self.folders.contains(&f) {
+                self.folders.push(f);
+            }
+        }
+        self.folders.sort_by_key(|f| f.to_lowercase());
+    }
+
+    /// Write the note. If another program (a sync tool, say) changed the file since we read it, that version is kept in .trash.
+    pub fn save(&mut self, i: usize) -> std::io::Result<()> {
+        self.rev += 1;
+        let path = self.notes[i].path.clone();
+        if disk_time(&path) > self.notes[i].modified {
+            fs::copy(&path, self.trash_path(self.notes[i].title())?)?;
+        }
+        fs::write(&path, &self.notes[i].text)?;
+        self.notes[i].modified = disk_time(&path);
+        Ok(())
+    }
+
+    /// Pick up changes another program made to the file since we read it.
+    pub fn refresh(&mut self, i: usize) {
+        let n = &mut self.notes[i];
+        let t = disk_time(&n.path);
+        if t > n.modified {
+            if let Ok(text) = fs::read_to_string(&n.path) {
+                (n.text, n.modified) = (text, t);
+                self.rev += 1;
+            }
+        }
     }
 
     pub fn rename(&mut self, i: usize, new_name: &str) -> std::io::Result<usize> {
         let new_name = clean_name(new_name);
         let path = self.root.join(format!("{new_name}.md"));
-        if path.exists() {
+        // Changing only upper/lower case points at the same file on Windows, so that one is fine.
+        if path.exists() && !self.notes[i].name.eq_ignore_ascii_case(&new_name) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a note with that name already exists"));
         }
         if let Some(dir) = path.parent() {
@@ -74,52 +147,35 @@ impl Vault {
         fs::rename(&self.notes[i].path, &path)?;
         self.notes[i].path = path;
         self.notes[i].name = new_name.clone();
-        self.notes.sort_by_key(|n| n.name.to_lowercase());
-        Ok(self.find(&new_name).unwrap())
+        self.add_folders(&new_name);
+        Ok(self.resorted(&new_name))
     }
 
     /// Moves the file to a ".trash" folder inside the vault instead of deleting it.
     pub fn trash(&mut self, i: usize) -> std::io::Result<()> {
-        let trash = self.root.join(".trash");
-        fs::create_dir_all(&trash)?;
-        let file = self.notes[i].path.file_name().unwrap().to_owned();
-        let mut dest = trash.join(&file);
-        let mut n = 1;
-        while dest.exists() {
-            dest = trash.join(format!("{} {n}.md", self.notes[i].title()));
-            n += 1;
-        }
-        fs::rename(&self.notes[i].path, dest)?;
+        fs::rename(&self.notes[i].path, self.trash_path(self.notes[i].title())?)?;
         self.notes.remove(i);
+        self.rev += 1;
         Ok(())
     }
 
-    /// Indexes of notes whose text links to note `i`.
-    pub fn backlinks(&self, i: usize) -> Vec<usize> {
-        (0..self.notes.len())
-            .filter(|&j| j != i && links(&self.notes[j].text).iter().any(|l| self.find(l) == Some(i)))
-            .collect()
-    }
-
-    /// All resolved links as (from, to) pairs, for the graph.
-    pub fn edges(&self) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        for (i, n) in self.notes.iter().enumerate() {
-            for l in links(&n.text) {
-                if let Some(j) = self.find(&l) {
-                    if j != i && !out.contains(&(i, j)) {
-                        out.push((i, j));
-                    }
-                }
-            }
+    /// A free file name in the vault's .trash folder.
+    fn trash_path(&self, title: &str) -> std::io::Result<PathBuf> {
+        let trash = self.root.join(".trash");
+        fs::create_dir_all(&trash)?;
+        let mut dest = trash.join(format!("{title}.md"));
+        let mut n = 1;
+        while dest.exists() {
+            dest = trash.join(format!("{title} {n}.md"));
+            n += 1;
         }
-        out
+        Ok(dest)
     }
 
     pub fn unused_name(&self, base: &str) -> String {
         let mut name = base.to_string();
         let mut n = 1;
-        while self.find(&name).is_some() || self.root.join(format!("{name}.md")).exists() {
+        while self.root.join(format!("{name}.md")).exists() {
             name = format!("{base} {n}");
             n += 1;
         }
@@ -127,7 +183,11 @@ impl Vault {
     }
 }
 
-fn collect(root: &Path, dir: &Path, out: &mut Vec<Note>) {
+fn disk_time(p: &Path) -> SystemTime {
+    fs::metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+fn collect(root: &Path, dir: &Path, v: &mut Vault) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let p = e.path();
@@ -135,53 +195,25 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<Note>) {
         if hidden {
             continue;
         }
+        let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
         if p.is_dir() {
-            collect(root, &p, out);
+            v.folders.push(rel);
+            collect(root, &p, v);
         } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")) {
-            let rel = p.strip_prefix(root).unwrap().with_extension("");
-            let name = rel.to_string_lossy().replace('\\', "/");
-            let text = fs::read_to_string(&p).unwrap_or_default();
-            out.push(Note { name, path: p, text });
+            // Files that aren't UTF-8 text are left out: showing them empty would risk saving them empty.
+            let Ok(text) = fs::read_to_string(&p) else { continue };
+            v.notes.push(Note { name: rel[..rel.len() - 3].to_string(), modified: disk_time(&p), path: p, text });
+        } else {
+            v.files.push((rel, disk_time(&p)));
         }
     }
 }
 
-/// Strip characters Windows won't allow in file names; keep "/" for folders.
+/// Strip characters Windows won't allow in file names; keep "/" for folders, but never climb out of the vault.
 pub fn clean_name(name: &str) -> String {
     let s: String = name.chars().filter(|c| !matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).collect();
-    let s = s.trim().trim_matches('/').to_string();
+    let s = s.split('/').map(str::trim).filter(|p| !p.is_empty() && *p != "." && *p != "..").collect::<Vec<_>>().join("/");
     if s.is_empty() { "Untitled".into() } else { s }
-}
-
-/// Targets of [[wiki-links]] in `text`: "[[Note#Heading|alias]]" gives "Note".
-pub fn links(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(a) = rest.find("[[") {
-        let after = &rest[a + 2..];
-        let Some(b) = after.find("]]") else { break };
-        let inner = &after[..b];
-        let target = inner.split('|').next().unwrap().split('#').next().unwrap().trim();
-        if !target.is_empty() && !inner.contains('\n') {
-            out.push(target.to_string());
-        }
-        rest = &after[b + 2..];
-    }
-    out
-}
-
-/// "#tags" in `text` (letters, digits, -, _, /), not headings and not pure numbers.
-pub fn tags(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for word in text.split(|c: char| c.is_whitespace() || c == ',' || c == '(' || c == ')') {
-        if let Some(t) = word.strip_prefix('#') {
-            let t: String = t.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '/')).collect();
-            if !t.is_empty() && !t.chars().all(|c| c.is_ascii_digit()) && !out.contains(&t) {
-                out.push(t);
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -189,29 +221,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_links() {
-        assert_eq!(links("see [[A]] and [[B#h|alias]] [[ ]] [[x\ny]] [[C]]"), vec!["A", "B", "C"]);
-        assert_eq!(links("[[open"), Vec::<String>::new());
-    }
-
-    #[test]
-    fn parses_tags() {
-        assert_eq!(tags("# Heading\n#idea text #idea #a/b, #123"), vec!["idea", "a/b"]);
-    }
-
-    #[test]
     fn vault_round_trip() {
         let dir = std::env::temp_dir().join(format!("vault-notes-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut v = Vault::open(dir.clone()).unwrap();
-        let a = v.create("A", "links to [[B]]").unwrap();
-        let b = v.create("Sub/B", "back to [[a]]").unwrap();
+        v.create("A", "links to [[B]]").unwrap();
+        let b = v.create("Sub/Deep/B", "back to [[a]]").unwrap();
         assert_eq!(v.find("b"), Some(b));
-        assert_eq!(v.backlinks(b), vec![v.find("A").unwrap()]);
-        assert_eq!(v.edges().len(), 2);
-        let a = v.rename(v.find("A").unwrap(), "Renamed").unwrap_or(a);
+        assert_eq!(v.folders, vec!["Sub", "Sub/Deep"]);
+        assert_eq!(v.notes[b].folder(), "Sub/Deep");
+        // Another program changes the file: a save keeps that version in .trash; a refresh picks it up.
+        let path = v.notes[b].path.clone();
+        fs::write(&path, "from sync").unwrap();
+        v.notes[b].modified = SystemTime::UNIX_EPOCH;
+        v.notes[b].text = "mine".into();
+        v.save(b).unwrap();
+        assert_eq!(fs::read_to_string(dir.join(".trash/B.md")).unwrap(), "from sync");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+        fs::write(&path, "newer").unwrap();
+        v.notes[b].modified = SystemTime::UNIX_EPOCH;
+        v.refresh(b);
+        assert_eq!(v.notes[b].text, "newer");
+        // The same title in another folder is its own note.
+        let other = v.create("B", "top").unwrap();
+        assert_eq!(v.notes[other].name, "B");
+        v.create_folder("", "Empty").unwrap();
+        let a = v.rename(v.find("A").unwrap(), "Renamed").unwrap();
         v.trash(a).unwrap();
-        assert_eq!(Vault::open(dir.clone()).unwrap().notes.len(), 1);
+        let again = Vault::open(dir.clone()).unwrap();
+        assert_eq!(again.notes.len(), 2);
+        assert!(again.folders.contains(&"Empty".to_string()));
+        assert_eq!(clean_name("../../x: y"), "x y");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,34 +1,63 @@
-//! Vault Notes: a local Markdown notes app with wiki-links, backlinks, tags, search, tabs and a graph view.
+//! Vault Notes: a local Markdown notes app laid out like the person's vault: a drill-down explorer with search,
+//! their ribbon, an editing toolbar, "/" commands, a command palette, graph code blocks and their plugins' features.
 
+mod chrome;
+mod editor;
+mod graphs;
+mod icons;
+mod markdown;
 mod plugins;
+mod sankey;
+mod showcase;
 mod vault;
 
-use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
-use std::collections::HashSet;
+use eframe::egui::{self, text::CCursor, text_selection::CCursorRange, Color32, FontFamily, FontId, Pos2, Rect, RichText, Stroke, Vec2};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use vault::{links, tags, Vault};
+use std::time::{Duration, Instant, SystemTime};
+use vault::Vault;
 
-// Default dark palette of the original's standard theme (the person's vault uses it, no custom theme).
-const ACCENT: Color32 = Color32::from_rgb(138, 92, 245);
-const BG: Color32 = Color32::from_rgb(30, 30, 30);
-const PANEL: Color32 = Color32::from_rgb(38, 38, 38);
-const BORDER: Color32 = Color32::from_rgb(54, 54, 54);
-const HOVER: Color32 = Color32::from_rgb(52, 52, 52);
-const TEXT: Color32 = Color32::from_rgb(218, 218, 218);
-const MUTED: Color32 = Color32::from_rgb(153, 153, 153);
-const FAINT: Color32 = Color32::from_rgb(102, 102, 102);
+pub const ACCENT: Color32 = Color32::from_rgb(138, 92, 245);
 const SCREENSHOT_FRAMES: u64 = 120;
+
+/// Theme colors of the original's default theme (the person's vault uses no custom theme).
+#[derive(Clone, Copy)]
+pub struct Pal {
+    pub bg: Color32,
+    pub panel: Color32,
+    pub border: Color32,
+    pub hover: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub faint: Color32,
+}
+
+static LIGHT: AtomicBool = AtomicBool::new(false);
+static NO_TIPS: AtomicBool = AtomicBool::new(false);
+
+pub fn pal() -> Pal {
+    if LIGHT.load(Ordering::Relaxed) {
+        Pal { bg: Color32::WHITE, panel: Color32::from_gray(246), border: Color32::from_gray(224), hover: Color32::from_gray(232), text: Color32::from_gray(34), muted: Color32::from_gray(92), faint: Color32::from_gray(160) }
+    } else {
+        Pal { bg: Color32::from_gray(28), panel: Color32::from_gray(40), border: Color32::from_gray(54), hover: Color32::from_gray(52), text: Color32::from_gray(218), muted: Color32::from_gray(153), faint: Color32::from_gray(102) }
+    }
+}
+
+pub fn hide_tooltips() -> bool {
+    NO_TIPS.load(Ordering::Relaxed)
+}
+
+fn tip(r: egui::Response, text: &str) -> egui::Response {
+    if hide_tooltips() { r } else { r.on_hover_text(text) }
+}
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Vault Notes")
-        .with_inner_size([1280.0, 800.0])
-        .with_min_inner_size([640.0, 400.0]);
+    let mut viewport = egui::ViewportBuilder::default().with_title("Vault Notes").with_inner_size([1440.0, 860.0]).with_min_inner_size([640.0, 400.0]);
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions::default();
     if screenshot.is_some() {
@@ -45,104 +74,284 @@ fn main() -> eframe::Result {
             }));
         }
     }
-    options.viewport = viewport;
-
+    options.viewport = if screenshot.is_some() { viewport } else { viewport.with_maximized(true) };
     eframe::run_native(
         "Vault Notes",
         options,
         Box::new(move |cc| {
-            style(&cc.egui_ctx);
+            fonts(&cc.egui_ctx);
             Ok(Box::new(App::new(screenshot)))
         }),
     )
 }
 
-fn style(ctx: &egui::Context) {
-    // Use the Windows interface font when present, like the original does; fall back to egui's own.
-    if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/segoeui.ttf") {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert("ui".into(), Arc::new(egui::FontData::from_owned(bytes)));
-        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "ui".into());
-        ctx.set_fonts(fonts);
+fn fonts(ctx: &egui::Context) {
+    // The Windows interface font (regular, bold, italic) when present, like the original; egui's own otherwise.
+    let mut defs = egui::FontDefinitions::default();
+    let base = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    for (key, file) in [("ui", "segoeui.ttf"), ("bold", "segoeuib.ttf"), ("italic", "segoeuii.ttf")] {
+        match std::fs::read(format!("C:/Windows/Fonts/{file}")) {
+            Ok(b) => {
+                defs.font_data.insert(key.into(), Arc::new(egui::FontData::from_owned(b)));
+                if key == "ui" {
+                    defs.families.entry(FontFamily::Proportional).or_default().insert(0, key.into());
+                } else {
+                    defs.families.insert(FontFamily::Name(key.into()), [vec![key.to_string()], base.clone()].concat());
+                }
+            }
+            Err(_) if key != "ui" => {
+                defs.families.insert(FontFamily::Name(key.into()), base.clone());
+            }
+            Err(_) => {}
+        }
     }
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = PANEL;
-    v.window_fill = PANEL;
-    v.window_stroke = Stroke::new(1.0, BORDER);
-    v.extreme_bg_color = BG;
-    v.override_text_color = Some(TEXT);
+    ctx.set_fonts(defs);
+}
+
+fn style(ctx: &egui::Context, hide_scroll: bool) {
+    let p = pal();
+    let mut v = if LIGHT.load(Ordering::Relaxed) { egui::Visuals::light() } else { egui::Visuals::dark() };
+    v.panel_fill = p.panel;
+    v.window_fill = p.panel;
+    v.window_stroke = Stroke::new(1.0, p.border);
+    v.extreme_bg_color = p.bg;
+    v.override_text_color = Some(p.text);
     v.selection.bg_fill = ACCENT.linear_multiply(0.45);
     v.hyperlink_color = ACCENT;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
     v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    v.widgets.inactive.bg_fill = Color32::from_rgb(50, 50, 50);
-    v.widgets.hovered.weak_bg_fill = HOVER;
+    v.widgets.inactive.bg_fill = p.hover;
+    v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_stroke = Stroke::NONE;
-    v.widgets.active.weak_bg_fill = HOVER;
+    v.widgets.active.weak_bg_fill = p.hover;
     ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = Vec2::new(6.0, 4.0);
         s.spacing.button_padding = Vec2::new(6.0, 3.0);
-        s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
-        s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+        s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
+        s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.0));
+        let mut sc = egui::style::ScrollStyle::floating();
+        if hide_scroll {
+            sc.bar_width = 0.0;
+            sc.floating_width = 0.0;
+            sc.floating_allocated_width = 0.0;
+        }
+        s.spacing.scroll = sc;
     });
+}
+
+fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
+}
+
+// ---------------------------------------------------------------- settings (kept in the app's own folder, never in the vault)
+
+/// Hider plugin switches: (key, label).
+const HIDER: [(&str, &str); 8] = [
+    ("tabs", "Hide tab bar"),
+    ("status", "Hide status bar"),
+    ("vault", "Hide vault name"),
+    ("scroll", "Hide scroll bars"),
+    ("tips", "Hide tooltips"),
+    ("explorer-buttons", "Hide file explorer buttons"),
+    ("inline-title", "Hide inline title"),
+    ("sidebar-toggle", "Hide sidebar toggle button"),
+];
+const H_TABS: usize = 0;
+const H_STATUS: usize = 1;
+const H_VAULT: usize = 2;
+const H_SCROLL: usize = 3;
+const H_TIPS: usize = 4;
+const H_EXPLORER: usize = 5;
+const H_TITLE: usize = 6;
+const H_TOGGLE: usize = 7;
+
+/// Ribbon from the person's vault, top to bottom: (command, plugin that adds it).
+const RIBBON: [(&str, &str); 6] = [("app:theme", "theme-toggle"), ("app:palette", "command-palette"), ("app:random", "improved-random-note"), ("app:readable", "cmdr"), ("app:template", "templates"), ("app:workspaces", "workspaces")];
+
+#[derive(Clone)]
+struct Settings {
+    light: bool,
+    readable: bool,
+    bionic: bool,
+    width: f32,
+    widths: Vec<(String, f32)>,
+    disabled: Vec<String>,
+    ribbon_hidden: Vec<String>,
+    template_folder: String,
+    workspaces: Vec<(String, Vec<String>)>,
+    hide: [bool; 8],
+    toolbar: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        // Hider: scroll bars and tooltips hidden by default (estimated: the vault has no Hider settings file).
+        Self { light: false, readable: true, bionic: true, width: 50.0, widths: Vec::new(), disabled: Vec::new(), ribbon_hidden: Vec::new(), template_folder: String::new(), workspaces: Vec::new(), hide: [false, false, false, true, true, false, false, false], toolbar: true }
+    }
+}
+
+fn app_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME")).map(|d| PathBuf::from(d).join("vault-notes"))
+}
+
+impl Settings {
+    fn load() -> Self {
+        let mut s = Self::default();
+        let Some(text) = app_dir().and_then(|d| std::fs::read_to_string(d.join("settings.txt")).ok()) else { return s };
+        let list = |v: &str| v.split('|').filter(|x| !x.is_empty()).map(String::from).collect::<Vec<_>>();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            match k {
+                "light" => s.light = v == "1",
+                "readable" => s.readable = v == "1",
+                "bionic" => s.bionic = v == "1",
+                "toolbar" => s.toolbar = v == "1",
+                "width" => s.width = v.parse().unwrap_or(50.0),
+                "disabled" => s.disabled = list(v),
+                "ribbon_hidden" => s.ribbon_hidden = list(v),
+                "template_folder" => s.template_folder = v.into(),
+                "widths" => s.widths = list(v).iter().filter_map(|e| e.rsplit_once('~').and_then(|(n, w)| Some((n.to_string(), w.parse().ok()?)))).collect(),
+                "workspace" => {
+                    let mut parts = list(v).into_iter();
+                    if let Some(name) = parts.next() {
+                        s.workspaces.push((name, parts.collect()));
+                    }
+                }
+                _ => {
+                    if let Some(i) = k.strip_prefix("hide.").and_then(|h| HIDER.iter().position(|(key, _)| *key == h)) {
+                        s.hide[i] = v == "1";
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    fn save(&self) {
+        let Some(dir) = app_dir() else { return };
+        let b = |x: bool| if x { "1" } else { "0" };
+        let mut out = format!(
+            "light={}\nreadable={}\nbionic={}\ntoolbar={}\nwidth={}\ndisabled={}\nribbon_hidden={}\ntemplate_folder={}\nwidths={}\n",
+            b(self.light),
+            b(self.readable),
+            b(self.bionic),
+            b(self.toolbar),
+            self.width,
+            self.disabled.join("|"),
+            self.ribbon_hidden.join("|"),
+            self.template_folder,
+            self.widths.iter().map(|(n, w)| format!("{n}~{w}")).collect::<Vec<_>>().join("|")
+        );
+        for (i, (k, _)) in HIDER.iter().enumerate() {
+            out += &format!("hide.{k}={}\n", b(self.hide[i]));
+        }
+        for (name, tabs) in &self.workspaces {
+            out += &format!("workspace={name}|{}\n", tabs.join("|"));
+        }
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("settings.txt"), out);
+    }
+}
+
+// ---------------------------------------------------------------- app state
+
+#[derive(PartialEq, Clone)]
+enum Tab {
+    Home,
+    Note(String),
 }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Side {
+    Explorer,
     Files,
-    Search,
-    Tags,
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum RightTab {
-    Backlinks,
-    Outgoing,
-    Tags,
-    Outline,
+enum SettingsTab {
+    General,
+    Plugins,
+    Hider,
+    Commander,
+    Toolbar,
+    Width,
+    Templates,
 }
 
+/// Where the explorer is: a folder ("" = vault top) or the Recents list.
 #[derive(PartialEq, Clone)]
-enum Tab {
-    Empty,
-    Note(String),
-    Graph,
+enum Loc {
+    Folder(String),
+    Recents,
+}
+
+struct Slash {
+    start: usize,
+    query: String,
+    sel: usize,
+    at: Pos2,
+    /// Where the menu was drawn last frame.
+    rect: Rect,
 }
 
 struct App {
     vault: Vault,
+    set: Settings,
     current: Option<usize>,
     tabs: Vec<Tab>,
     active: usize,
     history: Vec<String>,
     hist_pos: usize,
     side: Side,
-    right: RightTab,
+    left_open: bool,
     editing: bool,
-    collapsed: HashSet<String>,
+    loc: Loc,
+    back: Vec<Loc>,
+    fwd: Vec<Loc>,
+    highlight: Option<(String, Instant)>,
     search: String,
-    tag_filter: Option<String>,
+    collapsed: Vec<String>,
+    home_query: String,
     rename: String,
     vault_input: String,
     status: String,
     dirty_since: Option<Instant>,
-    switcher: Option<String>,
-    settings: bool,
-    graph: Vec<Vec2>,
-    graph_settle: u32,
+    palette: Option<(String, usize)>,
+    slash: Option<Slash>,
+    templates: bool,
+    workspaces: Option<String>,
+    settings: Option<SettingsTab>,
+    brush: Option<&'static str>,
+    hide_cursor: bool,
     screenshot: Option<PathBuf>,
     frames: u64,
     shot: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
     shot_requested: bool,
+    styled: Option<(bool, bool)>,
+    /// Width of the left sidebar last frame, so the note tabs line up with the note.
+    side_w: f32,
+    /// From the open vault's own plugin settings.
+    icon_map: HashMap<String, (String, Option<Color32>)>,
+    vault_widths: HashMap<String, f32>,
+    /// Search results (note, matching line) and the (query, vault revision) they are for: big vaults are too slow to search every frame.
+    hits: Vec<(usize, String)>,
+    hits_for: Option<(String, u32)>,
+    /// Position of a "/" whose menu was closed with Escape.
+    slash_off: Option<usize>,
 }
 
-fn config_file() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME")).map(|d| PathBuf::from(d).join("vault-notes").join("last-vault.txt"))
+fn last_vault_file() -> Option<PathBuf> {
+    app_dir().map(|d| d.join("last-vault.txt"))
+}
+
+/// Throwaway folder for the sample vault a screenshot uses.
+fn shot_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("vault-notes-shot-{}", std::process::id()))
 }
 
 fn default_vault() -> PathBuf {
-    if let Some(p) = config_file().and_then(|f| std::fs::read_to_string(f).ok()) {
+    if let Some(p) = last_vault_file().and_then(|f| std::fs::read_to_string(f).ok()) {
         let p = PathBuf::from(p.trim());
         if p.is_dir() {
             return p;
@@ -152,86 +361,109 @@ fn default_vault() -> PathBuf {
     home.join("Documents").join("Vault Notes")
 }
 
-const SAMPLES: &[(&str, &str)] = &[
-    ("Welcome", "This vault is just a folder of **Markdown** files on your computer. Nothing leaves this machine.\n\n## Getting around\n- Link notes by typing double square brackets, like [[Ideas]] or [[Projects/Garden plan]].\n- Click a link to a note that doesn't exist yet to create it: [[Book notes]].\n- See every note that links here in the right sidebar.\n- Open the **graph** to see how your notes connect.\n\n## Shortcuts\n- `Ctrl+N` new note\n- `Ctrl+O` quick switcher\n- `Ctrl+E` switch between editing and reading\n- `Ctrl+G` graph view\n- `Ctrl+click` a note to open it in a new tab\n\n> Tip: tag notes with words like #start to find them in the Tags panel.\n"),
-    ("Ideas", "A scratchpad for loose thoughts. #idea\n\n- [x] Try writing one note a day\n- [ ] Connect this note to [[Welcome]]\n- [ ] Plan the [[Projects/Garden plan]]\n\n---\n\nRandom thought: small notes that link to each other beat one giant document.\n"),
-    ("Projects/Garden plan", "Status: *planning* #project #outdoors\n\n## Steps\n1. Measure the beds\n2. Pick seeds from the [[Reading list]]\n3. Water schedule\n\n```\nbed A: tomatoes, basil\nbed B: beans\n```\n\nBack to [[Ideas]].\n"),
-    ("Reading list", "- A book about soil #idea\n- Notes on habits\n\nRelated: [[Ideas]]\n"),
-    ("Daily/2026-12-19", "Cleaned up the [[Projects/Garden plan]] and added to [[Ideas]]. #journal\n"),
-];
-
 impl App {
     fn new(screenshot: Option<PathBuf>) -> Self {
-        // Screenshots use a throwaway sample vault so a check never captures the person's own notes.
+        // Screenshots use a throwaway sample vault and default settings, so a check never captures the person's notes.
         let root = if screenshot.is_some() {
-            let d = std::env::temp_dir().join(format!("vault-notes-shot-{}", std::process::id())).join("Sample vault");
+            let d = shot_dir().join("Sample vault");
             let _ = std::fs::remove_dir_all(&d);
             d
         } else {
             default_vault()
         };
-        let shot = screenshot.is_some();
+        let set = if screenshot.is_some() { Settings::default() } else { Settings::load() };
         let mut app = Self {
-            vault: Vault { root: root.clone(), notes: Vec::new() },
+            vault: Vault { root: root.clone(), notes: Vec::new(), files: Vec::new(), folders: Vec::new(), rev: 0 },
+            set,
             current: None,
-            tabs: vec![Tab::Empty],
+            tabs: vec![Tab::Home],
             active: 0,
             history: Vec::new(),
             hist_pos: 0,
-            side: Side::Files,
-            right: RightTab::Backlinks,
+            side: Side::Explorer,
+            left_open: true,
             editing: false,
-            collapsed: HashSet::new(),
+            loc: Loc::Folder(String::new()),
+            back: Vec::new(),
+            fwd: Vec::new(),
+            highlight: None,
             search: String::new(),
-            tag_filter: None,
+            collapsed: Vec::new(),
+            home_query: String::new(),
             rename: String::new(),
             vault_input: root.display().to_string(),
             status: String::new(),
             dirty_since: None,
-            switcher: None,
-            settings: false,
-            graph: Vec::new(),
-            graph_settle: 0,
+            palette: None,
+            slash: None,
+            templates: false,
+            workspaces: None,
+            settings: None,
+            brush: None,
+            hide_cursor: false,
             screenshot,
             frames: 0,
             shot: Arc::new(Mutex::new(None)),
             shot_requested: false,
+            styled: None,
+            side_w: 300.0,
+            icon_map: HashMap::new(),
+            vault_widths: HashMap::new(),
+            hits: Vec::new(),
+            hits_for: None,
+            slash_off: None,
         };
+        LIGHT.store(app.set.light, Ordering::Relaxed);
         app.open_vault(root);
-        if shot {
-            // Show a second tab so the picture includes the tab bar in use.
-            if let Some(i) = app.vault.find("Ideas") {
-                app.tabs.insert(0, Tab::Note(app.vault.notes[i].name.clone()));
-                app.active = 1;
-            }
-        }
         app
+    }
+
+    fn on(&self, plugin: &str) -> bool {
+        matches!(plugin, "command-palette" | "templates" | "workspaces") || (plugins::native(plugin).is_some() && !self.set.disabled.iter().any(|d| d == plugin))
+    }
+
+    fn hidden(&self, h: usize) -> bool {
+        self.on("obsidian-hider") && self.set.hide[h]
+    }
+
+    fn save_settings(&self) {
+        if self.screenshot.is_none() {
+            self.set.save();
+        }
     }
 
     fn open_vault(&mut self, root: PathBuf) {
         self.flush();
         match Vault::open(root.clone()) {
             Ok(mut v) => {
+                let own = !root.join(".obsidian").exists();
                 if v.notes.is_empty() {
-                    for (name, text) in SAMPLES {
+                    for (name, text) in showcase::SAMPLES {
                         let _ = v.create(name, text);
                     }
+                } else if own && v.find(showcase::SHOWCASE).is_none() {
+                    // Notes made by this app (not a vault of the original app) also get the showcase.
+                    let _ = v.create(showcase::SHOWCASE, showcase::SHOWCASE_TEXT);
                 }
+                self.icon_map = plugins::sidebar_icons(&root);
+                self.vault_widths = plugins::note_widths(&root);
+                self.hits_for = None;
                 self.vault = v;
                 self.vault_input = root.display().to_string();
-                self.tabs = vec![Tab::Empty];
+                self.tabs = vec![Tab::Home];
                 self.active = 0;
                 self.history.clear();
                 self.hist_pos = 0;
                 self.current = None;
-                self.graph.clear();
-                let start = self.vault.find("Welcome").or(if self.vault.notes.is_empty() { None } else { Some(0) });
-                if start.is_some() {
-                    self.select(start, false);
-                }
+                self.loc = Loc::Folder(String::new());
+                self.back.clear();
+                self.fwd.clear();
+                // The person's vault opens "Hometab" on start; otherwise the showcase.
+                let start = self.vault.find("Hometab").or_else(|| self.vault.find(showcase::SHOWCASE)).or(if self.vault.notes.is_empty() { None } else { Some(0) });
+                self.select(start, false);
                 self.status = format!("Opened {} notes", self.vault.notes.len());
                 if self.screenshot.is_none() {
-                    if let Some(f) = config_file() {
+                    if let Some(f) = last_vault_file() {
                         let _ = std::fs::create_dir_all(f.parent().unwrap());
                         let _ = std::fs::write(f, root.display().to_string());
                     }
@@ -241,7 +473,6 @@ impl App {
         }
     }
 
-    /// Point `current` at the active tab's note (indexes move when notes are created or renamed).
     fn sync_current(&mut self) {
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
         self.current = match self.tabs.get(self.active) {
@@ -253,20 +484,28 @@ impl App {
     fn activate(&mut self, k: usize) {
         self.flush();
         self.active = k;
+        self.slash = None;
         self.sync_current();
-        self.rename = self.current.map(|i| self.vault.notes[i].name.clone()).unwrap_or_default();
+        if let Some(i) = self.current {
+            self.vault.refresh(i);
+            // shortcut: reading view lays out the whole note every frame, so huge notes open for editing; draw only visible lines if that matters.
+            if self.vault.notes[i].text.len() > 300_000 {
+                self.editing = true;
+            }
+        }
+        self.rename = self.current.map(|i| self.vault.notes[i].title().to_string()).unwrap_or_default();
     }
 
-    /// Open note `i` in the active tab, or a new tab; a note already open in a tab is switched to.
+    /// Open note `i` in the active tab or a new one; a note already open in a tab is switched to (Open Tab Settings).
     fn select(&mut self, i: Option<usize>, new_tab: bool) {
         let Some(i) = i else { return };
         let name = self.vault.notes[i].name.clone();
         let tab = Tab::Note(name.clone());
-        let k = if let Some(k) = self.tabs.iter().position(|t| *t == tab) {
+        let k = if let Some(k) = self.tabs.iter().position(|t| *t == tab).filter(|_| self.on("open-tab-settings")) {
             k
         } else if new_tab {
-            self.tabs.push(tab);
-            self.tabs.len() - 1
+            self.tabs.insert(self.active + 1, tab);
+            self.active + 1
         } else {
             self.tabs[self.active] = tab;
             self.active
@@ -297,7 +536,7 @@ impl App {
         self.flush();
         self.tabs.remove(k);
         if self.tabs.is_empty() {
-            self.tabs.push(Tab::Empty);
+            self.tabs.push(Tab::Home);
         }
         if self.active >= k && self.active > 0 {
             self.active -= 1;
@@ -306,18 +545,14 @@ impl App {
         self.activate(a);
     }
 
-    fn open_graph(&mut self) {
-        let k = match self.tabs.iter().position(|t| *t == Tab::Graph) {
-            Some(k) => k,
-            None => {
-                self.tabs.push(Tab::Graph);
-                self.tabs.len() - 1
-            }
-        };
-        self.activate(k);
+    fn new_tab(&mut self) {
+        // Home Tab replaces new empty tabs; Open Tab Settings puts them after the active one.
+        let at = if self.on("open-tab-settings") { self.active + 1 } else { self.tabs.len() };
+        self.tabs.insert(at, Tab::Home);
+        self.home_query.clear();
+        self.activate(at);
     }
 
-    /// Save pending edits now (on switching notes, closing, and after a short pause in typing).
     fn flush(&mut self) {
         if self.dirty_since.take().is_some() {
             if let Some(i) = self.current {
@@ -333,7 +568,6 @@ impl App {
             Some(i) => Some(i),
             None => match self.vault.create(target, "") {
                 Ok(i) => {
-                    self.graph.clear();
                     self.status = format!("Created {target}");
                     Some(i)
                 }
@@ -346,12 +580,20 @@ impl App {
         self.select(i, new_tab);
     }
 
+    fn here(&self) -> String {
+        match &self.loc {
+            Loc::Folder(f) => f.clone(),
+            Loc::Recents => String::new(),
+        }
+    }
+
     fn new_note(&mut self) {
         self.flush();
-        let name = self.vault.unused_name("Untitled");
+        let folder = self.here();
+        let base = if folder.is_empty() { "Untitled".to_string() } else { format!("{folder}/Untitled") };
+        let name = self.vault.unused_name(&base);
         match self.vault.create(&name, "") {
             Ok(i) => {
-                self.graph.clear();
                 self.select(Some(i), false);
                 self.editing = true;
             }
@@ -361,17 +603,16 @@ impl App {
 
     fn trash_current(&mut self) {
         let Some(i) = self.current else { return };
-        self.dirty_since = None;
+        self.flush();
         let name = self.vault.notes[i].name.clone();
         match self.vault.trash(i) {
             Ok(()) => {
                 self.tabs.retain(|t| *t != Tab::Note(name.clone()));
                 if self.tabs.is_empty() {
-                    self.tabs.push(Tab::Empty);
+                    self.tabs.push(Tab::Home);
                 }
                 self.history.retain(|h| *h != name);
                 self.hist_pos = self.history.len().saturating_sub(1);
-                self.graph.clear();
                 self.status = "Moved to .trash".into();
                 let a = self.active;
                 self.activate(a);
@@ -382,13 +623,16 @@ impl App {
 
     fn rename_current(&mut self) {
         let Some(i) = self.current else { return };
-        let old = self.vault.notes[i].name.clone();
-        if self.rename.trim() == old || self.rename.trim().is_empty() {
-            self.rename = old;
+        let note = &self.vault.notes[i];
+        let old = note.name.clone();
+        let folder = note.folder().to_string();
+        let new = if folder.is_empty() { self.rename.trim().to_string() } else { format!("{folder}/{}", self.rename.trim()) };
+        if self.rename.trim().is_empty() || new == old {
+            self.rename = note.title().to_string();
             return;
         }
         self.flush();
-        match self.vault.rename(i, &self.rename) {
+        match self.vault.rename(i, &new) {
             Ok(j) => {
                 let new = self.vault.notes[j].name.clone();
                 for t in self.tabs.iter_mut() {
@@ -401,341 +645,198 @@ impl App {
                         *h = new.clone();
                     }
                 }
-                self.graph.clear();
                 self.status = "Renamed".into();
             }
             Err(e) => self.status = format!("Couldn't rename: {e}"),
         }
         self.sync_current();
-        self.rename = self.current.map(|i| self.vault.notes[i].name.clone()).unwrap_or_default();
+        self.rename = self.current.map(|i| self.vault.notes[i].title().to_string()).unwrap_or_default();
+    }
+
+    fn random_note(&mut self) {
+        let n = self.vault.notes.len();
+        if n == 0 {
+            return;
+        }
+        let seed = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.subsec_nanos() as usize).unwrap_or(0);
+        let mut i = seed % n;
+        if Some(i) == self.current && n > 1 {
+            i = (i + 1) % n;
+        }
+        self.select(Some(i), false);
+    }
+
+    fn set_loc(&mut self, l: Loc) {
+        if l != self.loc {
+            self.back.push(self.loc.clone());
+            self.fwd.clear();
+            self.loc = l;
+        }
+    }
+
+    /// Reveal Active File: show the open note's folder in the explorer and flash its row.
+    fn reveal(&mut self) {
+        if let Some(i) = self.current {
+            let n = &self.vault.notes[i];
+            let (f, name) = (n.folder().to_string(), n.name.clone());
+            self.side = Side::Explorer;
+            self.left_open = true;
+            self.search.clear();
+            self.set_loc(Loc::Folder(f));
+            self.highlight = Some((name, Instant::now()));
+        }
+    }
+
+    fn note_width(&self) -> f32 {
+        let name = self.current.map(|i| self.vault.notes[i].name.as_str()).unwrap_or("");
+        self.set.widths.iter().find(|(n, _)| n == name).map(|w| w.1).or_else(|| self.vault_widths.get(name).copied()).unwrap_or(self.set.width)
+    }
+
+    /// Run a command from the palette, the "/" menu, the ribbon or the toolbar.
+    fn run(&mut self, ctx: &egui::Context, id: &str) {
+        match id {
+            "app:new-note" => self.new_note(),
+            "app:toggle-mode" => self.editing = !self.editing,
+            "app:palette" => self.palette = Some((String::new(), 0)),
+            "app:random" => self.random_note(),
+            "app:readable" => {
+                self.set.readable = !self.set.readable;
+                self.save_settings();
+            }
+            "app:theme" => {
+                self.set.light = !self.set.light;
+                LIGHT.store(self.set.light, Ordering::Relaxed);
+                self.save_settings();
+            }
+            "app:template" => self.templates = true,
+            "app:workspaces" => self.workspaces = Some(String::new()),
+            "app:bionic" => {
+                self.set.bionic = !self.set.bionic;
+                self.save_settings();
+            }
+            "app:reveal" => self.reveal(),
+            "app:home" => self.new_tab(),
+            "app:settings" => self.settings = Some(SettingsTab::General),
+            "app:delete" => self.trash_current(),
+            "app:close" => {
+                let a = self.active;
+                self.close_tab(a);
+            }
+            "app:width-reset" => {
+                if let Some(i) = self.current {
+                    let n = self.vault.notes[i].name.clone();
+                    self.set.widths.retain(|w| w.0 != n);
+                    self.save_settings();
+                }
+            }
+            "brush" => match self.brush {
+                Some(b) => self.edit(ctx, b),
+                None => self.status = "Format Brush: use a format button first, then the brush repeats it".into(),
+            },
+            other => self.edit(ctx, other),
+        }
+    }
+
+    fn editor_id(&self, i: usize) -> egui::Id {
+        egui::Id::unique(("editor", &self.vault.notes[i].name))
+    }
+
+    /// Apply an edit command to the open note's selection.
+    fn edit(&mut self, ctx: &egui::Context, id: &str) {
+        let Some(i) = self.current else {
+            self.status = "Open a note first".into();
+            return;
+        };
+        let eid = self.editor_id(i);
+        let mut state = egui::text_edit::TextEditState::load(ctx, eid).unwrap_or_default();
+        let len = self.vault.notes[i].text.chars().count();
+        let (a, b) = state.cursor.char_range().map(|r| (r.primary.index.0, r.secondary.index.0)).unwrap_or((len, len));
+        let Some((text, na, nb)) = editor::apply(id, &self.vault.notes[i].text, a.min(len), b.min(len)) else { return };
+        if editor::is_wrap(id) {
+            self.brush = editor::find(id).map(|c| c.id);
+        }
+        self.vault.notes[i].text = text;
+        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(na), CCursor::new(nb))));
+        state.store(ctx, eid);
+        ctx.memory_mut(|m| m.request_focus(eid));
+        self.editing = true;
+        self.dirty_since = Some(Instant::now());
+    }
+
+    fn insert_template(&mut self, ctx: &egui::Context, tpl: usize) {
+        let title = self.current.map(|i| self.vault.notes[i].title().to_string()).unwrap_or_default();
+        let now = chrono::Local::now();
+        let body = self.vault.notes[tpl].text.replace("{{title}}", &title).replace("{{date}}", &now.format("%m-%d-%Y").to_string()).replace("{{time}}", &now.format("%H:%M").to_string());
+        let Some(i) = self.current else { return };
+        let eid = self.editor_id(i);
+        let mut state = egui::text_edit::TextEditState::load(ctx, eid).unwrap_or_default();
+        let text = &self.vault.notes[i].text;
+        let at = state.cursor.char_range().map(|r| r.primary.index.0).unwrap_or(text.chars().count()).min(text.chars().count());
+        let byte = char_byte(text, at);
+        self.vault.notes[i].text.insert_str(byte, &body);
+        let end = at + body.chars().count();
+        state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(end))));
+        state.store(ctx, eid);
+        self.editing = true;
+        self.dirty_since = Some(Instant::now());
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let (n, o, e, g, w) = ctx.input_mut(|i| {
-            (
-                i.consume_key(egui::Modifiers::COMMAND, egui::Key::N),
-                i.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
-                i.consume_key(egui::Modifiers::COMMAND, egui::Key::E),
-                i.consume_key(egui::Modifiers::COMMAND, egui::Key::G),
-                i.consume_key(egui::Modifiers::COMMAND, egui::Key::W),
-            )
-        });
-        if n {
+        let keys = ctx.input_mut(|i| [egui::Key::N, egui::Key::P, egui::Key::E, egui::Key::W, egui::Key::T, egui::Key::B, egui::Key::I].map(|k| i.consume_key(egui::Modifiers::COMMAND, k)));
+        if keys[0] {
             self.new_note();
         }
-        if o {
-            self.switcher = Some(String::new());
+        if keys[1] {
+            self.palette = Some((String::new(), 0));
         }
-        if e && self.current.is_some() {
+        if keys[2] && self.current.is_some() {
             self.editing = !self.editing;
         }
-        if g {
-            self.open_graph();
-        }
-        if w {
+        if keys[3] {
             let a = self.active;
             self.close_tab(a);
         }
-    }
-
-    fn ribbon(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(10.0);
-        ui.vertical_centered(|ui| {
-            if icon(ui, "⇄", "Open quick switcher (Ctrl+O)", self.switcher.is_some()) {
-                self.switcher = Some(String::new());
-            }
-            if icon(ui, "◎", "Open graph view (Ctrl+G)", self.tabs.get(self.active) == Some(&Tab::Graph)) {
-                self.open_graph();
-            }
-            if icon(ui, "✚", "Create new note (Ctrl+N)", false) {
-                self.new_note();
-            }
-        });
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-            ui.add_space(8.0);
-            if icon(ui, "⚙", "Settings", self.settings) {
-                self.settings = !self.settings;
-            }
-        });
-    }
-
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        // Sidebar tab header.
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            for (s, glyph, tip) in [(Side::Files, "▤", "Files"), (Side::Search, "⌕", "Search"), (Side::Tags, "#", "Tags")] {
-                if icon(ui, glyph, tip, self.side == s) {
-                    self.side = s;
-                }
-            }
-        });
-        line(ui);
-        let footer = 38.0;
-        let mut open: Option<(usize, bool)> = None;
-        let body_h = ui.available_height() - footer;
-        ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
-            ui.set_min_height(body_h);
-            match self.side {
-                Side::Files => self.files(ui, &mut open),
-                Side::Search => self.search_pane(ui, &mut open),
-                Side::Tags => self.tags_pane(ui, &mut open),
-            }
-        });
-        if let Some((i, new_tab)) = open {
-            self.select(Some(i), new_tab);
+        if keys[4] {
+            self.new_tab();
         }
-        // Vault name footer, like the original's vault switcher.
-        line(ui);
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            let name = self.vault.root.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "Vault".into());
-            if ui.add(egui::Button::new(RichText::new(format!("{name}  ⇅")).strong()).frame(false)).on_hover_text("Switch vault").clicked() {
-                self.settings = true;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(4.0);
-                if icon(ui, "⚙", "Settings", false) {
-                    self.settings = true;
-                }
-            });
-        });
-    }
-
-    fn files(&mut self, ui: &mut egui::Ui, open: &mut Option<(usize, bool)>) {
-        ui.horizontal(|ui| {
-            ui.add_space(ui.available_width() / 2.0 - 34.0);
-            if icon(ui, "✚", "New note", false) {
-                self.new_note();
-            }
-            let all_collapsed = !self.collapsed.is_empty();
-            if icon(ui, if all_collapsed { "⊞" } else { "⊟" }, if all_collapsed { "Expand all" } else { "Collapse all" }, false) {
-                if all_collapsed {
-                    self.collapsed.clear();
-                } else {
-                    self.collapsed = self.vault.notes.iter().filter_map(|n| n.name.rsplit_once('/').map(|(f, _)| f.to_string())).flat_map(|f| ancestors(&f)).collect();
-                }
-            }
-        });
-        let ctrl = ui.input(|i| i.modifiers.command);
-        egui::ScrollArea::vertical().id_salt("files").auto_shrink([false, false]).show(ui, |ui| {
-            let mut shown_folders: HashSet<String> = HashSet::new();
-            for i in tree_order(&self.vault) {
-                let name = self.vault.notes[i].name.clone();
-                let parts: Vec<&str> = name.split('/').collect();
-                // Folder rows for this note's folders not yet shown.
-                let mut hidden = false;
-                for d in 1..parts.len() {
-                    let folder = parts[..d].join("/");
-                    if hidden {
-                        break;
-                    }
-                    if shown_folders.insert(folder.clone()) {
-                        let closed = self.collapsed.contains(&folder);
-                        if tree_row(ui, d - 1, &format!("{} {}", if closed { "▸" } else { "▾" }, parts[d - 1]), false, MUTED).clicked() {
-                            if closed {
-                                self.collapsed.remove(&folder);
-                            } else {
-                                self.collapsed.insert(folder.clone());
-                            }
-                        }
-                    }
-                    hidden = self.collapsed.contains(&folder);
-                }
-                if hidden {
-                    continue;
-                }
-                let r = tree_row(ui, parts.len() - 1, parts[parts.len() - 1], self.current == Some(i), TEXT);
-                if r.clicked() {
-                    *open = Some((i, ctrl));
-                }
-                if r.middle_clicked() {
-                    *open = Some((i, true));
-                }
-            }
-        });
-    }
-
-    fn search_pane(&mut self, ui: &mut egui::Ui, open: &mut Option<(usize, bool)>) {
-        ui.add_space(4.0);
-        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search...").desired_width(f32::INFINITY));
-        let q = self.search.to_lowercase();
-        egui::ScrollArea::vertical().id_salt("search").auto_shrink([false, false]).show(ui, |ui| {
-            if q.trim().is_empty() {
-                return;
-            }
-            let mut hits = 0;
-            for (i, n) in self.vault.notes.iter().enumerate() {
-                let lower = n.text.to_lowercase();
-                let pos = lower.find(&q);
-                if pos.is_none() && !n.name.to_lowercase().contains(&q) {
-                    continue;
-                }
-                hits += 1;
-                if ui.selectable_label(self.current == Some(i), RichText::new(n.title()).strong()).clicked() {
-                    *open = Some((i, false));
-                }
-                if let Some(p) = pos {
-                    let line = n.text[line_start(&n.text, p)..].lines().next().unwrap_or("");
-                    ui.label(RichText::new(truncate(line.trim(), 80)).small().color(MUTED));
-                }
-            }
-            ui.label(RichText::new(format!("{hits} result(s)")).small().color(MUTED));
-        });
-    }
-
-    fn tags_pane(&mut self, ui: &mut egui::Ui, open: &mut Option<(usize, bool)>) {
-        let mut all: Vec<(String, usize)> = Vec::new();
-        for n in &self.vault.notes {
-            for t in tags(&n.text) {
-                match all.iter_mut().find(|(x, _)| *x == t) {
-                    Some(e) => e.1 += 1,
-                    None => all.push((t, 1)),
-                }
-            }
+        if keys[5] && self.editing {
+            self.edit(ctx, "bold");
         }
-        all.sort();
-        egui::ScrollArea::vertical().id_salt("tags").auto_shrink([false, false]).show(ui, |ui| {
-            for (t, c) in &all {
-                let on = self.tag_filter.as_deref() == Some(t.as_str());
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(on, format!("#{t}")).clicked() {
-                        self.tag_filter = if on { None } else { Some(t.clone()) };
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(c.to_string()).small().color(MUTED)));
-                });
-                if on {
-                    for (i, n) in self.vault.notes.iter().enumerate() {
-                        if tags(&n.text).contains(t) && tree_row(ui, 1, n.title(), self.current == Some(i), TEXT).clicked() {
-                            *open = Some((i, false));
-                        }
-                    }
-                }
-            }
-            if all.is_empty() {
-                ui.label(RichText::new("No tags found.").color(MUTED));
-            }
-        });
-    }
-
-    fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        let mut activate = None;
-        let mut close = None;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.add_space(6.0);
-            for (k, t) in self.tabs.iter().enumerate() {
-                let title = match t {
-                    Tab::Empty => "New tab".to_string(),
-                    Tab::Graph => "Graph view".to_string(),
-                    Tab::Note(n) => n.rsplit('/').next().unwrap_or(n).to_string(),
-                };
-                let on = k == self.active;
-                let w = 180.0_f32.min((ui.available_width() - 40.0).max(80.0));
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), egui::Sense::click());
-                let fill = if on { BG } else if resp.hovered() { HOVER } else { Color32::TRANSPARENT };
-                ui.painter().rect_filled(rect.shrink2(Vec2::new(0.0, 0.0)), egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, fill);
-                ui.painter().with_clip_rect(egui::Rect::from_min_max(rect.min, rect.max - Vec2::new(26.0, 0.0))).text(
-                    rect.left_center() + Vec2::new(12.0, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    title,
-                    egui::FontId::proportional(13.0),
-                    if on { TEXT } else { MUTED },
-                );
-                let x = egui::Rect::from_center_size(rect.right_center() - Vec2::new(14.0, 0.0), Vec2::splat(18.0));
-                let xr = ui.interact(x, egui::Id::unique(("tab-close", k)), egui::Sense::click());
-                if on || resp.hovered() || xr.hovered() {
-                    if xr.hovered() {
-                        ui.painter().rect_filled(x, 3.0, HOVER);
-                    }
-                    ui.painter().text(x.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(15.0), MUTED);
-                }
-                if xr.clicked() || resp.middle_clicked() {
-                    close = Some(k);
-                } else if resp.clicked() {
-                    activate = Some(k);
-                }
-            }
-            if ui.add(egui::Button::new(RichText::new("+").size(18.0).color(MUTED)).frame(false)).on_hover_text("New tab").clicked() {
-                self.tabs.push(Tab::Empty);
-                activate = Some(self.tabs.len() - 1);
-            }
-        });
-        if let Some(k) = close {
-            self.close_tab(k);
-        } else if let Some(k) = activate {
-            self.activate(k);
+        if keys[6] && self.editing {
+            self.edit(ctx, "italic");
         }
     }
 
-    fn view_header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            let back = self.hist_pos > 0 && self.current.is_some();
-            let fwd = self.hist_pos + 1 < self.history.len();
-            if ui.add_enabled(back, egui::Button::new(RichText::new("←").size(16.0)).frame(false)).on_hover_text("Navigate back").clicked() {
-                self.go_history(-1);
-            }
-            if ui.add_enabled(fwd, egui::Button::new(RichText::new("→").size(16.0)).frame(false)).on_hover_text("Navigate forward").clicked() {
-                self.go_history(1);
-            }
-            let crumb = match (self.tabs.get(self.active), self.current) {
-                (_, Some(i)) => {
-                    let n = &self.vault.notes[i].name;
-                    match n.rsplit_once('/') {
-                        Some((f, t)) => (format!("{} / ", f.replace('/', " / ")), t.to_string()),
-                        None => (String::new(), n.clone()),
-                    }
-                }
-                (Some(Tab::Graph), _) => (String::new(), "Graph view".into()),
-                _ => (String::new(), "New tab".into()),
-            };
-            let width = ui.available_width();
-            ui.allocate_ui_with_layout(Vec2::new(width - 70.0, 24.0), egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                let mut job = egui::text::LayoutJob::default();
-                job.append(&crumb.0, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(13.0), color: MUTED, ..Default::default() });
-                job.append(&crumb.1, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(13.0), color: TEXT, ..Default::default() });
-                ui.label(job);
-            });
-            if self.current.is_some() {
-                let (glyph, tip) = if self.editing { ("📖", "Current view: editing. Click to read (Ctrl+E)") } else { ("✏", "Current view: reading. Click to edit (Ctrl+E)") };
-                if ui.add(egui::Button::new(RichText::new(glyph).size(15.0).color(MUTED)).frame(false)).on_hover_text(tip).clicked() {
-                    self.editing = !self.editing;
-                }
-                ui.menu_button(RichText::new("⋯").size(16.0).color(MUTED), |ui| {
-                    if ui.button(RichText::new("🗑  Delete file").color(Color32::from_rgb(230, 100, 100))).clicked() {
-                        self.trash_current();
-                        ui.close();
-                    }
-                });
-            }
-        });
-    }
+    // ------------------------------------------------------------ note body
 
     fn note_body(&mut self, ui: &mut egui::Ui, i: usize) {
-        // Readable line length: content column is centred and capped like the original's default.
-        let width = 700.0_f32.min(ui.available_width() - 40.0);
-        let pad = ((ui.available_width() - width) / 2.0).max(0.0);
-        egui::ScrollArea::vertical().id_salt(("note", i)).auto_shrink([false, false]).show(ui, |ui| {
+        let p = pal();
+        let avail = ui.available_width();
+        let width = if !self.set.readable {
+            avail - 60.0
+        } else if self.on("custom-note-width") {
+            (avail * self.note_width() / 100.0).clamp(280.0_f32.min(avail - 40.0), avail - 40.0)
+        } else {
+            700.0_f32.min(avail - 40.0)
+        };
+        let pad = ((avail - width) / 2.0).max(0.0);
+        egui::ScrollArea::vertical().id_salt(("note", &self.vault.notes[i].name)).auto_shrink([false, false]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(pad);
                 ui.vertical(|ui| {
                     ui.set_width(width);
-                    ui.add_space(28.0);
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.rename)
-                            .font(egui::FontId::proportional(30.0))
-                            .frame(egui::Frame::NONE)
-                            .desired_width(width)
-                            .text_color(Color32::WHITE),
-                    );
-                    if r.lost_focus() {
-                        self.rename_current();
+                    ui.add_space(24.0);
+                    if !self.hidden(H_TITLE) {
+                        let r = ui.add(egui::TextEdit::singleline(&mut self.rename).font(bold(26.0)).margin(egui::Margin::ZERO).frame(egui::Frame::NONE).desired_width(width).text_color(p.text));
+                        if r.lost_focus() {
+                            self.rename_current();
+                        }
+                        ui.add_space(10.0);
                     }
-                    ui.add_space(10.0);
-                    match self.current {
-                        Some(i) if self.editing => self.editor(ui, i),
-                        Some(i) => self.reader(ui, i),
-                        None => {}
+                    if self.editing {
+                        self.editor(ui, i);
+                    } else {
+                        self.reader(ui, i);
                     }
                     ui.add_space(80.0);
                 });
@@ -743,87 +844,171 @@ impl App {
         });
     }
 
+    /// Take the typed "/query" out of the note, then run the picked command at that spot.
+    fn accept_slash(&mut self, ctx: &egui::Context, i: usize, k: usize) {
+        let Some(s) = self.slash.take() else { return };
+        let Some(cmd) = find_commands(&s.query).get(k).copied() else { return };
+        let eid = self.editor_id(i);
+        let text = &mut self.vault.notes[i].text;
+        let (ba, bb) = (char_byte(text, s.start), char_byte(text, s.start + s.query.chars().count() + 1));
+        text.replace_range(ba..bb, "");
+        let mut st = egui::text_edit::TextEditState::load(ctx, eid).unwrap_or_default();
+        st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(s.start))));
+        st.store(ctx, eid);
+        ctx.memory_mut(|m| m.request_focus(eid));
+        self.dirty_since = Some(Instant::now());
+        self.run(ctx, cmd.id);
+        ctx.request_repaint();
+    }
+
     fn editor(&mut self, ui: &mut egui::Ui, i: usize) {
-        let r = ui.add(
-            egui::TextEdit::multiline(&mut self.vault.notes[i].text)
-                .font(egui::FontId::proportional(16.0))
-                .frame(egui::Frame::NONE)
-                .desired_width(f32::INFINITY)
-                .desired_rows(24)
-                .lock_focus(true),
-        );
-        if r.changed() {
+        let ctx = ui.ctx().clone();
+        let eid = self.editor_id(i);
+        let focused = ctx.memory(|m| m.has_focus(eid));
+        // "/" menu keys go to the menu, not the text.
+        let mut pick: Option<usize> = None;
+        if let Some(s) = &mut self.slash {
+            let (up, down, enter, esc) = ctx.input_mut(|inp| {
+                (inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown), inp.consume_key(egui::Modifiers::NONE, egui::Key::Enter) || inp.consume_key(egui::Modifiers::NONE, egui::Key::Tab), inp.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            });
+            let n = find_commands(&s.query).len();
+            if down && n > 0 {
+                s.sel = (s.sel + 1) % n;
+            }
+            if up && n > 0 {
+                s.sel = (s.sel + n - 1) % n;
+            }
+            if enter && n > 0 {
+                pick = Some(s.sel.min(n - 1));
+            }
+            if esc {
+                self.slash_off = self.slash.take().map(|s| s.start);
+            }
+        }
+        // URL into selection: pasting a link over selected text makes [text](link).
+        if focused && self.on("url-into-selection") {
+            let range = egui::text_edit::TextEditState::load(&ctx, eid).and_then(|s| s.cursor.char_range()).map(|r| (r.primary.index.0.min(r.secondary.index.0), r.primary.index.0.max(r.secondary.index.0)));
+            if let Some((a, b)) = range.filter(|(a, b)| a != b) {
+                let url = ctx.input_mut(|inp| {
+                    let pos = inp.events.iter().position(|e| matches!(e, egui::Event::Paste(s) if s.trim().starts_with("http") && !s.trim().contains(' ')));
+                    pos.map(|k| match inp.events.remove(k) {
+                        egui::Event::Paste(s) => s.trim().to_string(),
+                        _ => String::new(),
+                    })
+                });
+                if let Some(url) = url {
+                    let text = &mut self.vault.notes[i].text;
+                    let (ba, bb) = (char_byte(text, a), char_byte(text, b));
+                    let link = format!("[{}]({url})", &text[ba..bb]);
+                    text.replace_range(ba..bb, &link);
+                    let mut st = egui::text_edit::TextEditState::load(&ctx, eid).unwrap_or_default();
+                    st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(a + link.chars().count()))));
+                    st.store(&ctx, eid);
+                    self.dirty_since = Some(Instant::now());
+                }
+            }
+        }
+        // Cursor Goaway: hide the pointer while typing.
+        if self.on("cursor-goaway") {
+            let (typed, moved) = ctx.input(|inp| (inp.events.iter().any(|e| matches!(e, egui::Event::Text(_))), inp.pointer.delta() != Vec2::ZERO));
+            if typed && focused {
+                self.hide_cursor = true;
+            }
+            if moved {
+                self.hide_cursor = false;
+            }
+        }
+        let selected = egui::text_edit::TextEditState::load(&ctx, eid).and_then(|s| s.cursor.char_range()).filter(|r| r.primary != r.secondary);
+        let mut out = egui::TextEdit::multiline(&mut self.vault.notes[i].text).id(eid).font(FontId::proportional(16.0)).frame(egui::Frame::NONE).desired_width(f32::INFINITY).desired_rows(24).lock_focus(true).show(ui);
+        if out.response.changed() {
             self.dirty_since = Some(Instant::now());
+        }
+        // Commander: editor right-click menu. A right-click keeps the selection the menu is meant for.
+        if selected.is_some() && ctx.input(|inp| inp.pointer.button_pressed(egui::PointerButton::Secondary)) {
+            out.state.cursor.set_char_range(selected);
+            out.state.clone().store(&ctx, eid);
+        }
+        let mut menu_cmd: Option<&'static str> = None;
+        out.response.response.context_menu(|ui| {
+            for id in ["list-table", "bold", "italic", "table"] {
+                let c = editor::find(id).unwrap();
+                if ui.button(c.name.trim_start_matches("Editing Toolbar: ")).clicked() {
+                    menu_cmd = Some(c.id);
+                    ui.close();
+                }
+            }
+        });
+        if let Some(c) = menu_cmd {
+            self.edit(&ctx, c);
+            return;
+        }
+        // Find a "/query" right before the cursor (at line start or after a space).
+        let cursor = out.cursor_range.filter(|r| r.primary == r.secondary).map(|r| r.primary.index.0);
+        let text = &self.vault.notes[i].text;
+        self.slash = match (cursor, out.response.has_focus()) {
+            (Some(c), true) => {
+                let before: String = text.chars().take(c).collect();
+                let line = before.rsplit('\n').next().unwrap_or("");
+                line.rfind('/').and_then(|k| {
+                    let q = &line[k + 1..];
+                    let ok = (k == 0 || line[..k].ends_with(' ') || line[..k].ends_with('\t')) && !q.contains(' ') && q.chars().count() <= 30;
+                    ok.then(|| {
+                        let start = c - q.chars().count() - 1;
+                        let at = out.galley_pos + out.galley.pos_from_cursor(CCursor::new(c)).left_bottom().to_vec2();
+                        let old = self.slash.as_ref();
+                        let sel = old.filter(|s| s.start == start && s.query == q).map(|s| s.sel).unwrap_or(0);
+                        Slash { start, query: q.to_string(), sel, at, rect: old.map(|s| s.rect).unwrap_or(Rect::NOTHING) }
+                    })
+                })
+            }
+            // Pressing the mouse on the menu takes the focus off the note; the menu must outlive that to be clicked.
+            _ => self.slash.take().filter(|s| ctx.pointer_latest_pos().is_some_and(|q| s.rect.contains(q))),
+        };
+        if self.slash_off.is_some() && self.slash.as_ref().map(|s| s.start) == self.slash_off {
+            self.slash = None;
+        } else {
+            self.slash_off = None;
+        }
+        let Some(s) = &self.slash else { return };
+        let matches = find_commands(&s.query);
+        let p = pal();
+        let mut clicked = pick;
+        let menu = egui::Area::new(egui::Id::unique("slash")).fixed_pos(s.at + Vec2::new(0.0, 4.0)).order(egui::Order::Foreground).show(&ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(320.0);
+                if matches.is_empty() {
+                    ui.label(RichText::new("No commands found.").color(p.faint));
+                }
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for (k, c) in matches.iter().enumerate() {
+                        let r = command_row(ui, c, k == s.sel, &p);
+                        if k == s.sel {
+                            r.scroll_to_me(None);
+                        }
+                        if r.clicked() {
+                            clicked = Some(k);
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(s) = &mut self.slash {
+            s.rect = menu.response.rect;
+        }
+        // Last thing this frame: the text box must be drawn every frame to keep the keyboard, and the command may change which note `i` is.
+        if let Some(k) = clicked {
+            self.accept_slash(&ctx, i, k);
         }
     }
 
     fn reader(&mut self, ui: &mut egui::Ui, i: usize) {
+        let text = self.vault.notes[i].text.clone();
         let mut clicked: Option<String> = None;
         let mut toggle: Option<usize> = None;
-        let text = self.vault.notes[i].text.clone();
-        let mut in_code = false;
-        let mut code = String::new();
-        let body = 16.0;
-        for (ln, raw) in text.lines().enumerate() {
-            let t = raw.trim_start();
-            if t.starts_with("```") {
-                if in_code {
-                    egui::Frame::new().fill(PANEL).inner_margin(10.0).corner_radius(4.0).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(RichText::new(code.trim_end()).monospace().size(14.0));
-                    });
-                    code.clear();
-                }
-                in_code = !in_code;
-                continue;
-            }
-            if in_code {
-                code.push_str(raw);
-                code.push('\n');
-                continue;
-            }
-            if t.is_empty() {
-                ui.add_space(8.0);
-            } else if let Some((level, rest)) = heading(t) {
-                let size = [26.0, 23.0, 20.0, 18.0, 16.0, 16.0][level - 1];
-                ui.add_space(if level <= 2 { 10.0 } else { 6.0 });
-                ui.horizontal_wrapped(|ui| inline(ui, rest, size, true, &mut clicked));
-            } else if t == "---" || t == "***" {
-                ui.add_space(6.0);
-                line(ui);
-                ui.add_space(6.0);
-            } else if let Some(rest) = t.strip_prefix("- [ ] ").or(t.strip_prefix("- [x] ")).or(t.strip_prefix("- [X] ")) {
-                let mut done = !t.starts_with("- [ ]");
-                ui.horizontal_wrapped(|ui| {
-                    if ui.checkbox(&mut done, "").changed() {
-                        toggle = Some(ln);
-                    }
-                    inline(ui, rest, body, false, &mut clicked);
-                });
-            } else if let Some(rest) = t.strip_prefix("- ").or(t.strip_prefix("* ")).or(t.strip_prefix("+ ")) {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("   •  ").size(body).color(MUTED));
-                    inline(ui, rest, body, false, &mut clicked);
-                });
-            } else if let Some((num, rest)) = numbered(t) {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("   {num}.  ")).size(body).color(MUTED));
-                    inline(ui, rest, body, false, &mut clicked);
-                });
-            } else if let Some(rest) = t.strip_prefix('>') {
-                egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
-                    let r = ui.horizontal_wrapped(|ui| inline(ui, rest.trim_start(), body, false, &mut clicked)).response;
-                    ui.painter().vline(r.rect.left() - 12.0, r.rect.y_range(), Stroke::new(2.0, ACCENT));
-                });
-            } else {
-                ui.horizontal_wrapped(|ui| inline(ui, t, body, false, &mut clicked));
-            }
-        }
-        if in_code && !code.is_empty() {
-            ui.label(RichText::new(code.trim_end()).monospace());
-        }
+        let opts = markdown::Md { size: 16.0, bionic: self.set.bionic && self.on("bionic-reading"), icons: self.on("obsidian-icon-shortcodes"), plugins: true };
+        markdown::render(ui, &text, &opts, &mut clicked, &mut toggle);
         if text.trim().is_empty() {
-            ui.label(RichText::new("This note is empty. Click ✏ (or Ctrl+E) to write.").color(FAINT));
+            ui.label(RichText::new("This note is empty. Click the pencil (or Ctrl+E) to write.").color(pal().faint));
         }
         if let Some(ln) = toggle {
             let note = &mut self.vault.notes[i];
@@ -840,258 +1025,376 @@ impl App {
         }
     }
 
-    fn empty_tab(&mut self, ui: &mut egui::Ui) {
+    /// Home Tab: a logo, a search box over every note and a few shortcuts.
+    fn home(&mut self, ui: &mut egui::Ui) {
+        let p = pal();
+        let mut open = None;
+        let mut run = None;
         ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.3);
-            for (label, hint) in [("Create new note", "Ctrl+N"), ("Go to file", "Ctrl+O"), ("Open graph view", "Ctrl+G"), ("Close", "Ctrl+W")] {
-                if ui.add(egui::Button::new(RichText::new(format!("{label}  ({hint})")).color(ACCENT).size(15.0)).frame(false)).clicked() {
-                    match label {
-                        "Create new note" => self.new_note(),
-                        "Go to file" => self.switcher = Some(String::new()),
-                        "Open graph view" => self.open_graph(),
-                        _ => {
-                            let a = self.active;
-                            self.close_tab(a);
+            ui.add_space((ui.available_height() * 0.18).max(20.0));
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(96.0), egui::Sense::hover());
+            icons::paint(ui.painter(), r, "martini", ACCENT);
+            ui.add_space(18.0);
+            let w = 520.0_f32.min(ui.available_width() - 40.0);
+            egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(w);
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
+                    icons::paint(ui.painter(), r, "search", p.faint);
+                    ui.add(egui::TextEdit::singleline(&mut self.home_query).hint_text("Type to start search...").frame(egui::Frame::NONE).font(FontId::proportional(16.0)).desired_width(f32::INFINITY));
+                });
+            });
+            let q = self.home_query.trim().to_lowercase();
+            if !q.is_empty() {
+                let hits: Vec<usize> = (0..self.vault.notes.len()).filter(|&i| self.vault.notes[i].name.to_lowercase().contains(&q)).take(20).collect();
+                ui.add_space(4.0);
+                egui::Frame::new().fill(p.panel).corner_radius(8.0).inner_margin(6.0).show(ui, |ui| {
+                    ui.set_width(w);
+                    for &i in &hits {
+                        let n = &self.vault.notes[i];
+                        if ui.add(egui::Button::new(RichText::new(n.title()).color(p.text)).frame(false)).clicked() {
+                            open = Some(i);
+                        }
+                        if !n.folder().is_empty() {
+                            ui.label(RichText::new(n.folder()).size(11.0).color(p.faint));
                         }
                     }
-                }
+                    if hits.is_empty() {
+                        ui.label(RichText::new("No notes found").color(p.faint));
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        open = open.or(hits.first().copied());
+                    }
+                });
             }
-        });
-    }
-
-    fn right_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            for (t, glyph, tip) in [(RightTab::Backlinks, "⇠", "Backlinks"), (RightTab::Outgoing, "↗", "Outgoing links"), (RightTab::Tags, "#", "Tags"), (RightTab::Outline, "≡", "Outline")] {
-                if icon(ui, glyph, tip, self.right == t) {
-                    self.right = t;
-                }
-            }
-        });
-        line(ui);
-        let Some(i) = self.current else {
-            ui.add_space(8.0);
-            ui.label(RichText::new("No file is open.").color(FAINT));
-            return;
-        };
-        let mut open: Option<String> = None;
-        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("right").auto_shrink([false, false]).show(ui, |ui| match self.right {
-                RightTab::Backlinks => {
-                    let back = self.vault.backlinks(i);
-                    ui.label(RichText::new(format!("Backlinks for {}", self.vault.notes[i].title())).strong());
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(format!("Linked mentions  {}", back.len())).color(MUTED));
-                    for j in &back {
-                        let n = &self.vault.notes[*j];
-                        if ui.link(RichText::new(n.title()).color(TEXT)).clicked() {
-                            open = Some(n.name.clone());
-                        }
-                        let title = self.vault.notes[i].title().to_lowercase();
-                        if let Some(l) = n.text.lines().find(|l| l.to_lowercase().contains(&format!("[[{title}")) || l.to_lowercase().contains(&self.vault.notes[i].name.to_lowercase())) {
-                            egui::Frame::new().fill(BG).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(RichText::new(truncate(l.trim(), 120)).small().color(MUTED));
-                            });
-                        }
-                        ui.add_space(4.0);
-                    }
-                    if back.is_empty() {
-                        ui.label(RichText::new("No backlinks found.").color(FAINT));
-                    }
-                }
-                RightTab::Outgoing => {
-                    let out = links(&self.vault.notes[i].text);
-                    ui.label(RichText::new(format!("Outgoing links from {}", self.vault.notes[i].title())).strong());
-                    ui.add_space(6.0);
-                    let mut seen = Vec::new();
-                    for l in out {
-                        if seen.contains(&l) {
-                            continue;
-                        }
-                        let exists = self.vault.find(&l).is_some();
-                        let text = RichText::new(&l).color(if exists { TEXT } else { FAINT });
-                        if ui.link(text).on_hover_text(if exists { "Open" } else { "Not created yet: click to create" }).clicked() {
-                            open = Some(l.clone());
-                        }
-                        seen.push(l);
-                    }
-                    if seen.is_empty() {
-                        ui.label(RichText::new("No links found.").color(FAINT));
-                    }
-                }
-                RightTab::Tags => {
-                    let t = tags(&self.vault.notes[i].text);
-                    ui.label(RichText::new("Tags in this note").strong());
-                    ui.add_space(6.0);
-                    for tag in &t {
-                        if ui.link(RichText::new(format!("#{tag}")).color(ACCENT)).clicked() {
-                            self.side = Side::Tags;
-                            self.tag_filter = Some(tag.clone());
-                        }
-                    }
-                    if t.is_empty() {
-                        ui.label(RichText::new("No tags found.").color(FAINT));
-                    }
-                }
-                RightTab::Outline => {
-                    // shortcut: clicking a heading switches to reading but doesn't scroll to it yet.
-                    let text = self.vault.notes[i].text.clone();
-                    let mut any = false;
-                    for l in text.lines() {
-                        if let Some((level, rest)) = heading(l.trim_start()) {
-                            any = true;
-                            ui.horizontal(|ui| {
-                                ui.add_space((level as f32 - 1.0) * 14.0);
-                                if ui.link(RichText::new(rest).color(TEXT)).clicked() {
-                                    self.editing = false;
-                                }
-                            });
-                        }
-                    }
-                    if !any {
-                        ui.label(RichText::new("No headings found.").color(FAINT));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() - 340.0).max(0.0) / 2.0);
+                for (icon, label, cmd) in [("square-pen", "New note", "app:new-note"), ("dice", "Random note", "app:random"), ("terminal", "Commands", "app:palette")] {
+                    let r = ui.add(egui::Button::new(RichText::new(format!("      {label}")).color(p.muted)).min_size(Vec2::new(108.0, 30.0)));
+                    icons::paint(ui.painter(), Rect::from_center_size(r.rect.left_center() + Vec2::new(16.0, 0.0), Vec2::splat(14.0)), icon, p.muted);
+                    if r.clicked() {
+                        run = Some(cmd);
                     }
                 }
             });
         });
-        if let Some(l) = open {
-            let ctrl = ui.input(|i| i.modifiers.command);
-            self.open_link(&l, ctrl);
+        if let Some(i) = open {
+            self.home_query.clear();
+            self.select(Some(i), false);
+        }
+        if let Some(c) = run {
+            let ctx = ui.ctx().clone();
+            self.run(&ctx, c);
         }
     }
 
-    fn graph_view(&mut self, ui: &mut egui::Ui) {
-        let n = self.vault.notes.len();
-        let edges = self.vault.edges();
-        if self.graph.len() != n {
-            // Start nodes on a circle; the force layout below spreads them out.
-            self.graph = (0..n)
-                .map(|k| {
-                    let a = k as f32 / n.max(1) as f32 * std::f32::consts::TAU;
-                    Vec2::new(a.cos(), a.sin()) * 150.0
-                })
-                .collect();
-            self.graph_settle = 300;
-        }
-        if self.graph_settle > 0 {
-            self.graph_settle -= 1;
-            layout_step(&mut self.graph, &edges);
-            ui.ctx().request_repaint();
-        }
-        let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, BG);
-        let center = rect.center().to_vec2();
-        let hover = ui.input(|i| i.pointer.hover_pos());
-        let pos = |k: usize| (self.graph[k] + center).to_pos2();
-        let degree = |k: usize| edges.iter().filter(|(a, b)| *a == k || *b == k).count() as f32;
-        let hovered = hover.and_then(|h| (0..n).find(|&k| pos(k).distance(h) < 6.0 + degree(k) * 1.5 + 4.0));
-        for (a, b) in &edges {
-            let lit = hovered.is_some_and(|h| h == *a || h == *b);
-            painter.line_segment([pos(*a), pos(*b)], Stroke::new(if lit { 1.5 } else { 1.0 }, if lit { ACCENT } else { Color32::from_gray(70) }));
-        }
-        for k in 0..n {
-            let r = 4.0 + degree(k) * 1.5;
-            let active = self.current == Some(k) || hovered == Some(k);
-            painter.circle_filled(pos(k), r, if active { ACCENT } else { Color32::from_gray(160) });
-            painter.text(pos(k) + Vec2::new(0.0, r + 4.0), egui::Align2::CENTER_TOP, self.vault.notes[k].title(), egui::FontId::proportional(12.0), if active { TEXT } else { MUTED });
-        }
-        painter.text(rect.left_top() + Vec2::new(12.0, 10.0), egui::Align2::LEFT_TOP, format!("{n} notes · {} links", edges.len()), egui::FontId::proportional(12.0), FAINT);
-        if let Some(h) = hovered {
-            if ui.input(|i| i.pointer.primary_clicked()) {
-                // Graph stays open in its tab; the note opens in a new tab unless one already shows it.
-                self.select(Some(h), true);
-            }
-        }
-    }
+    // ------------------------------------------------------------ dialogs
 
-    fn switcher(&mut self, ctx: &egui::Context) {
-        let Some(mut q) = self.switcher.take() else { return };
+    fn command_palette(&mut self, ctx: &egui::Context) {
+        let Some((mut q, mut sel)) = self.palette.take() else { return };
+        let p = pal();
         let mut keep = true;
-        let mut pick = None;
-        egui::Window::new("Quick switcher").title_bar(false).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 80.0]).fixed_size([520.0, 300.0]).show(ctx, |ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Find or create a note...").desired_width(f32::INFINITY).font(egui::FontId::proportional(16.0)));
-            r.request_focus();
-            line(ui);
-            let ql = q.to_lowercase();
-            let matches: Vec<usize> = (0..self.vault.notes.len()).filter(|&i| self.vault.notes[i].name.to_lowercase().contains(&ql)).take(12).collect();
-            for &i in &matches {
-                if ui.selectable_label(false, &self.vault.notes[i].name).clicked() {
-                    pick = Some(self.vault.notes[i].name.clone());
-                }
+        let mut pick: Option<&'static str> = None;
+        let matches = find_commands(&q);
+        let (up, down, enter, esc) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, egui::Key::Enter), i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)));
+        if !matches.is_empty() {
+            if down {
+                sel = (sel + 1) % matches.len();
             }
-            if !q.trim().is_empty() && matches.is_empty() {
-                ui.label(RichText::new(format!("Enter to create \"{}\"", q.trim())).color(MUTED));
+            if up {
+                sel = (sel + matches.len() - 1) % matches.len();
             }
-            ui.add_space(4.0);
-            ui.label(RichText::new("↵ to open    esc to dismiss").small().color(FAINT));
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !q.trim().is_empty() {
-                pick = Some(matches.first().map(|&i| self.vault.notes[i].name.clone()).unwrap_or_else(|| q.trim().to_string()));
+            sel = sel.min(matches.len() - 1);
+            if enter {
+                pick = Some(matches[sel].id);
             }
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                keep = false;
-            }
-        });
-        if let Some(p) = pick {
-            self.open_link(&p, false);
+        }
+        if esc {
             keep = false;
         }
-        if keep {
-            self.switcher = Some(q);
+        egui::Window::new("Command palette").title_bar(false).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 80.0]).fixed_size([560.0, 380.0]).show(ctx, |ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Select a command...").desired_width(f32::INFINITY).font(FontId::proportional(16.0)));
+            r.request_focus();
+            if r.changed() {
+                sel = 0;
+            }
+            line(ui, p.border);
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (k, c) in matches.iter().enumerate() {
+                    let row = command_row(ui, c, k == sel, &p);
+                    if k == sel && (up || down) {
+                        row.scroll_to_me(None);
+                    }
+                    if row.clicked() {
+                        pick = Some(c.id);
+                    }
+                }
+            });
+            ui.label(RichText::new("↑↓ to navigate    ↵ to use    esc to dismiss").small().color(p.faint));
+        });
+        if let Some(id) = pick {
+            self.run(ctx, id);
+            keep = false;
+        }
+        if keep && self.palette.is_none() {
+            self.palette = Some((q, sel));
+        }
+    }
+
+    fn template_picker(&mut self, ctx: &egui::Context) {
+        if !self.templates {
+            return;
+        }
+        let p = pal();
+        let mut open = true;
+        let mut pick = None;
+        let folder = self.set.template_folder.trim().trim_matches('/').to_string();
+        let mut new_folder = None;
+        egui::Window::new("Insert template").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 90.0]).fixed_size([440.0, 300.0]).show(ctx, |ui| {
+            if folder.is_empty() {
+                ui.label(RichText::new("Template folder location isn't set.").color(p.text));
+                ui.label(RichText::new("Pick the folder that holds your templates:").color(p.muted));
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    for f in &self.vault.folders {
+                        if ui.button(f).clicked() {
+                            new_folder = Some(f.clone());
+                        }
+                    }
+                });
+                return;
+            }
+            let list: Vec<usize> = (0..self.vault.notes.len()).filter(|&i| self.vault.notes[i].name.starts_with(&format!("{folder}/"))).collect();
+            if list.is_empty() {
+                ui.label(RichText::new(format!("No templates in \"{folder}\".")).color(p.faint));
+            }
+            for i in list {
+                if ui.button(self.vault.notes[i].title()).clicked() {
+                    pick = Some(i);
+                }
+            }
+            ui.add_space(6.0);
+            if ui.small_button("Change folder").clicked() {
+                new_folder = Some(String::new());
+            }
+        });
+        if let Some(f) = new_folder {
+            self.set.template_folder = f;
+            self.save_settings();
+        }
+        if let Some(t) = pick {
+            if self.current.is_some() {
+                self.insert_template(ctx, t);
+            } else {
+                self.status = "Open a note first".into();
+            }
+            open = false;
+        }
+        self.templates = open;
+    }
+
+    fn workspace_manager(&mut self, ctx: &egui::Context) {
+        let Some(mut name) = self.workspaces.take() else { return };
+        let p = pal();
+        let mut open = true;
+        let mut load = None;
+        let mut delete = None;
+        let mut save = false;
+        egui::Window::new("Manage workspace layouts").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 90.0]).fixed_size([440.0, 300.0]).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut name).hint_text("Name of workspace layout").desired_width(300.0));
+                save = ui.button("Save").clicked() && !name.trim().is_empty();
+            });
+            line(ui, p.border);
+            if self.set.workspaces.is_empty() {
+                ui.label(RichText::new("No saved layouts. Saving keeps the open tabs.").color(p.faint));
+            }
+            for (k, (n, tabs)) in self.set.workspaces.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new(n).strong()).clicked() {
+                        load = Some(k);
+                    }
+                    ui.label(RichText::new(plural(tabs.len(), "tab")).small().color(p.faint));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::button(ui, "x", "Delete", 20.0, p.muted, p.hover, false).clicked() {
+                            delete = Some(k);
+                        }
+                    });
+                });
+            }
+        });
+        if save {
+            let tabs: Vec<String> = self.tabs.iter().filter_map(|t| if let Tab::Note(n) = t { Some(n.clone()) } else { None }).collect();
+            self.set.workspaces.retain(|w| w.0 != name.trim());
+            self.set.workspaces.push((name.trim().to_string(), tabs));
+            self.save_settings();
+            name.clear();
+        }
+        if let Some(k) = load {
+            let tabs: Vec<Tab> = self.set.workspaces[k].1.iter().filter(|n| self.vault.find(n).is_some()).map(|n| Tab::Note(n.clone())).collect();
+            self.tabs = if tabs.is_empty() { vec![Tab::Home] } else { tabs };
+            self.activate(0);
+            open = false;
+        }
+        if let Some(k) = delete {
+            self.set.workspaces.remove(k);
+            self.save_settings();
+        }
+        if open {
+            self.workspaces = Some(name);
         }
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
-        if !self.settings {
-            return;
-        }
+        let Some(mut tab) = self.settings else { return };
+        let p = pal();
         let mut open = true;
         let mut go = false;
-        egui::Window::new("Settings").open(&mut open).collapsible(false).default_size([620.0, 480.0]).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.label(RichText::new("Vault folder").strong());
-            ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.vault_input).desired_width(ui.available_width() - 70.0));
-                go = ui.button("Open").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            });
-            ui.label(RichText::new("Any folder of Markdown files works, including a vault made with the original app.").small().color(MUTED));
-            ui.add_space(10.0);
-            line(ui);
-            let list = plugins::installed(&self.vault.root);
-            ui.label(RichText::new(format!("Community plugins  {}", list.len())).strong());
-            ui.label(
-                RichText::new("These plugins are written in JavaScript for the original app. They are bundled with this build and listed here, but this version can't run them yet.")
-                    .small()
-                    .color(MUTED),
-            );
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical().id_salt("plugins").show(ui, |ui| {
-                for p in &list {
-                    egui::Frame::new().fill(BG).inner_margin(8.0).corner_radius(4.0).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&p.name).strong());
-                            ui.label(RichText::new(format!("v{}", p.version)).small().color(MUTED));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(p.source).small().color(FAINT)));
-                        });
-                        if !p.author.is_empty() {
-                            ui.label(RichText::new(format!("By {}", p.author)).small().color(MUTED));
+        let mut changed = false;
+        egui::Window::new("Settings").open(&mut open).collapsible(false).default_size([720.0, 520.0]).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(150.0);
+                    for (t, label) in [(SettingsTab::General, "General"), (SettingsTab::Plugins, "Community plugins"), (SettingsTab::Hider, "Hider"), (SettingsTab::Commander, "Commander"), (SettingsTab::Toolbar, "Editing Toolbar"), (SettingsTab::Width, "Custom Note Width"), (SettingsTab::Templates, "Templates")] {
+                        if ui.selectable_label(tab == t, label).clicked() {
+                            tab = t;
                         }
-                        if !p.description.is_empty() {
-                            ui.label(RichText::new(&p.description).small());
+                    }
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    egui::ScrollArea::vertical().id_salt("settings").max_height(480.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match tab {
+                            SettingsTab::General => {
+                                ui.label(RichText::new("Vault folder").strong());
+                                ui.horizontal(|ui| {
+                                    let r = ui.add(egui::TextEdit::singleline(&mut self.vault_input).desired_width(ui.available_width() - 70.0));
+                                    go = ui.button("Open").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                                });
+                                ui.label(RichText::new("Any folder of Markdown files works, including a vault made with the original app. Settings stay in this app's own folder.").small().color(p.muted));
+                                ui.add_space(8.0);
+                                changed |= ui.checkbox(&mut self.set.light, "Light mode").changed();
+                                changed |= ui.checkbox(&mut self.set.readable, "Readable line length").changed();
+                                changed |= ui.checkbox(&mut self.set.bionic, "Bionic reading in reading view").changed();
+                            }
+                            SettingsTab::Plugins => {
+                                ui.label(RichText::new("Plugins this app runs natively. Switch one off to turn its feature off.").small().color(p.muted));
+                                ui.add_space(6.0);
+                                for pl in &plugins::installed(&self.vault.root) {
+                                    let native = plugins::native(&pl.id);
+                                    egui::Frame::new().fill(p.bg).inner_margin(8.0).corner_radius(4.0).show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&pl.name).strong());
+                                            if !pl.version.is_empty() {
+                                                ui.label(RichText::new(format!("v{}  {}", pl.version, pl.author)).small().color(p.muted));
+                                            }
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if native.is_some() {
+                                                    let mut on = !self.set.disabled.contains(&pl.id);
+                                                    if ui.checkbox(&mut on, "").changed() {
+                                                        self.set.disabled.retain(|d| d != &pl.id);
+                                                        if !on {
+                                                            self.set.disabled.push(pl.id.clone());
+                                                        }
+                                                        changed = true;
+                                                    }
+                                                } else {
+                                                    ui.label(RichText::new("No version for this app yet").small().color(p.faint));
+                                                }
+                                            });
+                                        });
+                                        ui.label(RichText::new(native.unwrap_or(&pl.description)).small().color(if native.is_some() { p.text } else { p.muted }));
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            }
+                            SettingsTab::Hider => {
+                                if !self.on("obsidian-hider") {
+                                    ui.label(RichText::new("Hider is switched off under Community plugins.").color(p.faint));
+                                }
+                                for (k, (_, label)) in HIDER.iter().enumerate() {
+                                    changed |= ui.checkbox(&mut self.set.hide[k], *label).changed();
+                                }
+                            }
+                            SettingsTab::Commander => {
+                                ui.label(RichText::new("Left ribbon").strong());
+                                for (cmd, _) in RIBBON {
+                                    let c = editor::find(cmd).unwrap();
+                                    let mut shown = !self.set.ribbon_hidden.iter().any(|h| h == cmd);
+                                    if ui.checkbox(&mut shown, c.name).changed() {
+                                        self.set.ribbon_hidden.retain(|h| h != cmd);
+                                        if !shown {
+                                            self.set.ribbon_hidden.push(cmd.to_string());
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("Editor menu").strong());
+                                ui.label(RichText::new("Right-click while editing: List to Table, Bold, Italic, Insert table.").color(p.muted));
+                            }
+                            SettingsTab::Toolbar => {
+                                changed |= ui.checkbox(&mut self.set.toolbar, "Show the toolbar at the top of notes").changed();
+                                ui.label(RichText::new(format!("Font color {}   Background color {}", editor::FONT_COLOR, editor::BG_COLOR)).small().color(p.muted));
+                            }
+                            SettingsTab::Width => {
+                                ui.label("Default note width (% of the editor)");
+                                changed |= ui.add(egui::Slider::new(&mut self.set.width, 10.0..=100.0).suffix("%")).changed();
+                                ui.label(RichText::new(format!("{} with their own width; use the status bar slider to change a note's width.", plural(self.set.widths.len(), "note"))).small().color(p.muted));
+                            }
+                            SettingsTab::Templates => {
+                                ui.label("Template folder location");
+                                changed |= ui.text_edit_singleline(&mut self.set.template_folder).changed();
+                                ui.label(RichText::new("{{title}}, {{date}} (MM-DD-YYYY) and {{time}} are filled in when inserting.").small().color(p.muted));
+                            }
                         }
                     });
-                    ui.add_space(4.0);
-                }
-                if list.is_empty() {
-                    ui.label(RichText::new("No plugins found next to the app or in this vault.").color(FAINT));
-                }
+                });
             });
         });
+        if changed {
+            LIGHT.store(self.set.light, Ordering::Relaxed);
+            self.save_settings();
+        }
         if go {
             self.open_vault(PathBuf::from(self.vault_input.trim()));
         }
-        self.settings = open;
+        self.settings = open.then_some(tab);
+    }
+
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        let Some(i) = self.current else { return };
+        let p = pal();
+        let name = self.vault.notes[i].name.clone();
+        let mut w = self.note_width();
+        let mut changed = false;
+        egui::Area::new(egui::Id::unique("status")).anchor(egui::Align2::RIGHT_BOTTOM, [0.0, 0.0]).show(ctx, |ui| {
+            egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).corner_radius(egui::CornerRadius { nw: 6, ..Default::default() }).inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if self.dirty_since.is_some() {
+                        ui.label(RichText::new("Saving…").size(12.0).color(p.faint));
+                    }
+                    if self.on("custom-note-width") && self.set.readable {
+                        ui.spacing_mut().slider_width = 85.0;
+                        changed = ui.add(egui::Slider::new(&mut w, 10.0..=100.0).show_value(false)).changed();
+                        changed |= ui.add(egui::DragValue::new(&mut w).range(10.0..=100.0).max_decimals(0)).changed();
+                        ui.label(RichText::new("%").size(12.0).color(p.muted));
+                        ui.add_space(8.0);
+                    }
+                    let (icon, label) = if self.editing { ("pencil-line", "Editing: click to read") } else { ("book-open", "Reading: click to edit") };
+                    if icons::button(ui, icon, label, 24.0, p.muted, p.hover, false).clicked() {
+                        self.editing = !self.editing;
+                    }
+                });
+            });
+        });
+        if changed {
+            self.set.widths.retain(|x| x.0 != name);
+            self.set.widths.push((name, w.round()));
+            self.save_settings();
+        }
     }
 
     fn take_screenshot(&mut self, ctx: &egui::Context) {
@@ -1114,7 +1417,7 @@ impl App {
                 Some(Ok(())) => {}
                 other => eprintln!("screenshot failed: {other:?}"),
             }
-            let _ = std::fs::remove_dir_all(&self.vault.root);
+            let _ = std::fs::remove_dir_all(shot_dir());
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -1135,41 +1438,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.sync_current();
-        self.shortcuts(&ctx);
-        self.sync_current();
-
-        let side_frame = egui::Frame::new().fill(PANEL);
-        egui::Panel::left("ribbon").exact_size(44.0).resizable(false).frame(side_frame.stroke(Stroke::new(1.0, BORDER))).show(ui, |ui| self.ribbon(ui));
-        egui::Panel::left("sidebar").default_size(260.0).frame(side_frame.inner_margin(egui::Margin { left: 4, right: 4, top: 6, bottom: 2 })).show(ui, |ui| self.sidebar(ui));
-        egui::Panel::right("right").default_size(280.0).frame(side_frame.inner_margin(egui::Margin { left: 4, right: 4, top: 6, bottom: 2 })).show(ui, |ui| self.right_panel(ui));
-        egui::Panel::top("tabs").exact_size(38.0).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 0 })).show(ui, |ui| self.tab_bar(ui));
-        egui::Panel::top("header").exact_size(38.0).frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(4, 6))).show(ui, |ui| self.view_header(ui));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ui, |ui| match (self.tabs[self.active].clone(), self.current) {
-            (Tab::Graph, _) => self.graph_view(ui),
-            (_, Some(i)) => self.note_body(ui, i),
-            _ => self.empty_tab(ui),
-        });
-        // Status bar floats at the bottom right, like the original's.
-        if let Some(i) = self.current {
-            let t = &self.vault.notes[i].text;
-            let saved = if self.dirty_since.is_some() { "Saving…" } else { "" };
-            let msg = format!("{saved}   {} backlinks   {} words   {} characters", self.vault.backlinks(i).len(), t.split_whitespace().count(), t.chars().count());
-            egui::Area::new(egui::Id::unique("status")).anchor(egui::Align2::RIGHT_BOTTOM, [0.0, 0.0]).interactable(false).show(&ctx, |ui| {
-                egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, BORDER)).corner_radius(egui::CornerRadius { nw: 6, ..Default::default() }).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
-                    ui.label(RichText::new(msg.trim()).size(12.0).color(MUTED));
-                });
-            });
-        }
-        if !self.status.is_empty() && self.screenshot.is_none() {
-            egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::RIGHT_TOP, [-300.0, 50.0]).interactable(false).show(&ctx, |ui| {
-                ui.label(RichText::new(&self.status).size(12.0).color(FAINT));
-            });
-        }
-        self.switcher(&ctx);
-        self.settings_window(&ctx);
-        self.take_screenshot(&ctx);
+        self.draw(ui);
     }
 
     fn on_exit(&mut self) {
@@ -1177,156 +1446,232 @@ impl eframe::App for App {
     }
 }
 
-fn icon(ui: &mut egui::Ui, glyph: &str, tip: &str, on: bool) -> bool {
-    let text = RichText::new(glyph).size(16.0).color(if on { TEXT } else { MUTED });
-    let b = egui::Button::new(text).frame(on).fill(if on { HOVER } else { Color32::TRANSPARENT }).min_size(Vec2::splat(28.0));
-    ui.add(b).on_hover_text(tip).clicked()
-}
+impl App {
+    /// One frame of the whole window (apart from eframe, so tests can run it without one).
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let key = (self.set.light, self.hidden(H_SCROLL));
+        if self.styled != Some(key) {
+            style(&ctx, key.1);
+            self.styled = Some(key);
+        }
+        NO_TIPS.store(self.hidden(H_TIPS), Ordering::Relaxed);
+        let p = pal();
+        self.sync_current();
+        self.shortcuts(&ctx);
+        self.sync_current();
+        if self.hide_cursor {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
 
-fn line(ui: &mut egui::Ui) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
-    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, BORDER));
-}
-
-/// One file-tree row: full-width hover/selected background, indented by depth.
-fn tree_row(ui: &mut egui::Ui, depth: usize, text: &str, selected: bool, color: Color32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), egui::Sense::click());
-    let fill = if selected { Color32::from_rgb(56, 56, 56) } else if resp.hovered() { HOVER } else { Color32::TRANSPARENT };
-    ui.painter().rect_filled(rect, 4.0, fill);
-    for d in 0..depth {
-        let x = rect.left() + 14.0 + d as f32 * 16.0;
-        ui.painter().vline(x, rect.y_range(), Stroke::new(1.0, BORDER));
+        let (panel, bg) = (egui::Frame::new().fill(p.panel), egui::Frame::new().fill(p.bg));
+        egui::Panel::top("top").exact_size(40.0).frame(panel).show(ui, |ui| self.top_row(ui));
+        egui::Panel::left("ribbon").exact_size(44.0).resizable(false).frame(panel).show(ui, |ui| self.ribbon(ui));
+        if self.left_open {
+            // The original's sidebar takes about a fifth of the window.
+            let width = (ctx.content_rect().width() * 0.19).clamp(280.0, 490.0);
+            self.side_w = egui::Panel::left("sidebar").default_size(width).min_size(220.0).frame(bg).show(ui, |ui| self.sidebar(ui)).response.rect.width();
+        }
+        egui::Panel::top("header").exact_size(38.0).show_separator_line(false).frame(bg).show(ui, |ui| self.view_header(ui));
+        if self.current.is_some() && self.on("editing-toolbar") && self.set.toolbar {
+            egui::Panel::top("toolbar").exact_size(38.0).show_separator_line(false).frame(bg).show(ui, |ui| self.toolbar(ui));
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| match self.current {
+            Some(i) => self.note_body(ui, i),
+            None => self.home(ui),
+        });
+        if !self.hidden(H_STATUS) {
+            self.status_bar(&ctx);
+        }
+        if !self.status.is_empty() && self.screenshot.is_none() {
+            egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::RIGHT_TOP, [-16.0, 90.0]).interactable(false).show(&ctx, |ui| {
+                ui.label(RichText::new(&self.status).size(12.0).color(p.faint));
+            });
+        }
+        self.command_palette(&ctx);
+        self.template_picker(&ctx);
+        self.workspace_manager(&ctx);
+        self.settings_window(&ctx);
+        self.take_screenshot(&ctx);
     }
-    ui.painter().text(rect.left_center() + Vec2::new(10.0 + depth as f32 * 16.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(14.0), if selected { Color32::WHITE } else { color });
+}
+
+// ---------------------------------------------------------------- small UI pieces
+
+fn line(ui: &mut egui::Ui, c: Color32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, c));
+}
+
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+fn command_row(ui: &mut egui::Ui, c: &editor::Cmd, sel: bool, p: &Pal) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(200.0), 28.0), egui::Sense::click());
+    if sel || resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, p.hover);
+    }
+    icons::paint(ui.painter(), Rect::from_center_size(rect.left_center() + Vec2::new(14.0, 0.0), Vec2::splat(15.0)), c.icon, p.muted);
+    ui.painter().text(rect.left_center() + Vec2::new(30.0, 0.0), egui::Align2::LEFT_CENTER, c.name, FontId::proportional(13.5), p.text);
     resp
 }
 
-/// Display order for the file tree: folders before files at every level, then by name.
-fn tree_order(v: &Vault) -> Vec<usize> {
-    let key = |name: &str| -> Vec<(u8, String)> {
-        let parts: Vec<&str> = name.split('/').collect();
-        parts.iter().enumerate().map(|(k, p)| (u8::from(k == parts.len() - 1), p.to_lowercase())).collect()
-    };
-    let mut order: Vec<usize> = (0..v.notes.len()).collect();
-    order.sort_by_key(|&i| key(&v.notes[i].name));
-    order
+fn find_commands(q: &str) -> Vec<&'static editor::Cmd> {
+    let q = q.to_lowercase();
+    let mut found: Vec<_> = editor::COMMANDS.iter().filter(|c| fuzzy(&c.name.to_lowercase(), &q)).collect();
+    found.sort_by_key(|c| !c.name.to_lowercase().contains(&q)); // exact words before loose matches
+    found
 }
 
-fn ancestors(folder: &str) -> Vec<String> {
-    let parts: Vec<&str> = folder.split('/').collect();
-    (1..=parts.len()).map(|d| parts[..d].join("/")).collect()
+/// Every letter of `q` appears in `s` in order (the palette's loose matching).
+fn fuzzy(s: &str, q: &str) -> bool {
+    let mut it = s.chars();
+    q.chars().filter(|c| !c.is_whitespace()).all(|c| it.any(|x| x == c))
 }
 
-/// One step of a simple force layout: nodes repel, links pull, everything drifts to the centre.
-fn layout_step(p: &mut [Vec2], edges: &[(usize, usize)]) {
-    let n = p.len();
-    let mut f = vec![Vec2::ZERO; n];
-    for a in 0..n {
-        for b in (a + 1)..n {
-            let d = p[a] - p[b];
-            let dist2 = d.length_sq().max(25.0);
-            let push = d / dist2.sqrt() * (6000.0 / dist2);
-            f[a] += push;
-            f[b] -= push;
-        }
-        f[a] -= p[a] * 0.01;
-    }
-    for &(a, b) in edges {
-        let d = p[b] - p[a];
-        let pull = d * 0.02;
-        f[a] += pull;
-        f[b] -= pull;
-    }
-    for k in 0..n {
-        p[k] += f[k].clamp(Vec2::splat(-10.0), Vec2::splat(10.0));
-    }
-}
-
-fn heading(t: &str) -> Option<(usize, &str)> {
-    let level = t.chars().take_while(|&c| c == '#').count();
-    (1..=6).contains(&level).then(|| t[level..].strip_prefix(' ')).flatten().map(|r| (level, r))
-}
-
-fn numbered(t: &str) -> Option<(&str, &str)> {
-    let (num, rest) = t.split_once(". ")?;
-    (!num.is_empty() && num.chars().all(|c| c.is_ascii_digit())).then_some((num, rest))
-}
-
-fn line_start(text: &str, byte: usize) -> usize {
-    text[..byte].rfind('\n').map(|i| i + 1).unwrap_or(0)
+fn char_byte(s: &str, ch: usize) -> usize {
+    s.char_indices().nth(ch).map(|(b, _)| b).unwrap_or(s.len())
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        s.chars().take(max).collect::<String>() + "…"
+    if s.chars().count() <= max { s.to_string() } else { s.chars().take(max).collect::<String>() + "…" }
+}
+
+fn local(t: SystemTime) -> chrono::DateTime<chrono::Local> {
+    chrono::DateTime::<chrono::Local>::from(t)
+}
+
+/// Mobile Explorer's date: time today, "Yesterday", weekday this week, else "Dec 3" (with the year if older).
+fn short_date(t: SystemTime) -> String {
+    let d = local(t);
+    let now = chrono::Local::now();
+    let days = (now.date_naive() - d.date_naive()).num_days();
+    let same_year = d.format("%Y").to_string() == now.format("%Y").to_string();
+    match days {
+        i64::MIN..=0 => d.format("%-I:%M %p").to_string(),
+        1 => "Yesterday".into(),
+        2..=6 => d.format("%A").to_string(),
+        _ if same_year => d.format("%b %-d").to_string(),
+        _ => d.format("%b %-d, %Y").to_string(),
     }
 }
 
-/// Inline Markdown: [[links]], **bold**, *italic*, `code` and #tags. Words are separate widgets so lines wrap.
-// shortcut: no nested emphasis, plain [text](url) links or images; add a real Markdown parser if notes need them.
-fn inline(ui: &mut egui::Ui, text: &str, size: f32, bold: bool, clicked: &mut Option<String>) {
-    ui.spacing_mut().item_spacing.x = 0.0;
-    let mut rest = text;
-    let word = |ui: &mut egui::Ui, s: &str, rich: &dyn Fn(RichText) -> RichText| {
-        for (k, w) in s.split(' ').enumerate() {
-            let piece = if k == 0 { w.to_string() } else { format!(" {w}") };
-            if !piece.is_empty() {
-                let mut r = RichText::new(piece).size(size).color(TEXT);
-                if bold {
-                    r = r.strong().color(Color32::WHITE);
-                }
-                ui.label(rich(r));
-            }
-        }
-    };
-    while !rest.is_empty() {
-        let next = ["[[", "**", "`", "*", "#"].iter().filter_map(|m| rest.find(m).map(|p| (p, *m))).min_by_key(|(p, m)| (*p, std::cmp::Reverse(m.len())));
-        let Some((p, m)) = next else {
-            word(ui, rest, &|r| r);
-            break;
+fn full_date(t: SystemTime) -> String {
+    local(t).format("%Y-%m-%d %H:%M").to_string()
+}
+
+/// Recents groups: Today, Yesterday, Previous 7 Days, Previous 30 Days, then month names, then years.
+fn time_group(t: SystemTime) -> String {
+    let d = local(t);
+    let now = chrono::Local::now();
+    let days = (now.date_naive() - d.date_naive()).num_days();
+    let same_year = d.format("%Y").to_string() == now.format("%Y").to_string();
+    match days {
+        i64::MIN..=0 => "Today".into(),
+        1 => "Yesterday".into(),
+        2..=7 => "Previous 7 Days".into(),
+        8..=30 => "Previous 30 Days".into(),
+        _ if same_year => d.format("%B").to_string(),
+        _ => d.format("%Y").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_matching_and_counts() {
+        assert!(fuzzy("editing toolbar: toggle bold", "tbold"));
+        assert!(!fuzzy("bold", "x"));
+        assert_eq!(plural(1, "note"), "1 note");
+        assert_eq!(plural(3, "folder"), "3 folders");
+        assert_eq!(char_byte("héllo", 2), 3);
+    }
+
+    /// Drives the real window without a screen: types, clicks and checks what lands in the note.
+    #[test]
+    fn using_the_window() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        let mut app = App::new(Some(PathBuf::from("unused.png")));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 860.0)));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| app.draw(ui));
+            out.textures_delta.clear();
         };
-        word(ui, &rest[..p], &|r| r);
-        let after = &rest[p + m.len()..];
-        let close = match m {
-            "[[" => "]]",
-            "#" => "",
-            other => other,
-        };
-        if m == "#" {
-            let tag: String = after.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '/')).collect();
-            let at_word_start = p == 0 || rest[..p].ends_with(' ');
-            if tag.is_empty() || !at_word_start {
-                word(ui, "#", &|r| r);
-                rest = after;
-            } else {
-                ui.label(RichText::new(format!("#{tag}")).size(size - 1.0).color(ACCENT).background_color(ACCENT.linear_multiply(0.15)));
-                rest = &after[tag.len()..];
-            }
-            continue;
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let click = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+        let left = egui::PointerButton::Primary;
+        frame(&mut app, vec![]);
+        assert_eq!(app.vault.notes[app.current.unwrap()].name, showcase::SHOWCASE);
+
+        // Typing "/toggle bold" and Enter runs the command.
+        app.new_note();
+        let i = app.current.unwrap();
+        ctx.memory_mut(|m| m.request_focus(app.editor_id(i)));
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("/bold".into())]);
+        assert!(app.slash.is_some());
+        frame(&mut app, vec![key(egui::Key::Enter)]);
+        assert_eq!(app.vault.notes[i].text, "****");
+
+        // Escape closes the menu and leaves the text; clicking a row with the mouse works too.
+        app.vault.notes[i].text.clear();
+        frame(&mut app, vec![egui::Event::Text("/italic".into())]);
+        frame(&mut app, vec![key(egui::Key::Escape)]);
+        frame(&mut app, vec![]);
+        assert!(app.slash.is_none());
+        assert_eq!(app.vault.notes[i].text, "/italic");
+        ctx.memory_mut(|m| m.request_focus(app.editor_id(i)));
+        app.vault.notes[i].text.clear();
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("/toggle italics".replace(' ', "").into())]);
+        frame(&mut app, vec![]);
+        let row = app.slash.as_ref().unwrap().rect.left_top() + Vec2::new(60.0, 20.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(row)]);
+        frame(&mut app, vec![click(row, left, true)]);
+        frame(&mut app, vec![click(row, left, false)]);
+        assert_eq!(app.vault.notes[i].text, "**");
+
+        // A right-click keeps the selection for the menu.
+        app.vault.notes[i].text = "- a\n- b".into();
+        let eid = app.editor_id(i);
+        let mut st = egui::text_edit::TextEditState::load(&ctx, eid).unwrap();
+        st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(7))));
+        st.store(&ctx, eid);
+        frame(&mut app, vec![]);
+        let at = ctx.read_response(eid).unwrap().rect.left_top() + Vec2::new(8.0, 8.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, vec![click(at, egui::PointerButton::Secondary, true)]);
+        frame(&mut app, vec![click(at, egui::PointerButton::Secondary, false)]);
+        app.edit(&ctx, "list-table");
+        assert_eq!(app.vault.notes[i].text, "| a |\n| --- |\n| b |");
+
+        // Search finds text inside notes; every dialog, tab and settings page draws.
+        app.search = "tomatoes".into();
+        frame(&mut app, vec![]);
+        assert_eq!(app.hits.len(), 1);
+        app.search.clear();
+        app.side = Side::Files;
+        for loc in [Loc::Recents, Loc::Folder("Projects".into())] {
+            app.side = if loc == Loc::Recents { Side::Files } else { Side::Explorer };
+            frame(&mut app, vec![]);
+            app.side = Side::Explorer;
+            app.loc = loc;
+            frame(&mut app, vec![]);
         }
-        let Some(end) = after.find(close) else {
-            word(ui, m, &|r| r);
-            rest = after;
-            continue;
-        };
-        let inner = &after[..end];
-        match m {
-            "[[" => {
-                let target = inner.split('|').next().unwrap().split('#').next().unwrap().trim().to_string();
-                let label = inner.split('|').nth(1).unwrap_or(inner).trim();
-                let resp = ui.add(egui::Label::new(RichText::new(label).size(size).color(ACCENT).underline()).sense(egui::Sense::click()));
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&target).clicked() {
-                    *clicked = Some(target);
-                }
-            }
-            "**" => word(ui, inner, &|r| r.strong().color(Color32::WHITE)),
-            "*" => word(ui, inner, &|r| r.italics()),
-            _ => {
-                ui.label(RichText::new(inner).size(size - 2.0).monospace().color(TEXT).background_color(PANEL));
-            }
+        for tab in [SettingsTab::General, SettingsTab::Plugins, SettingsTab::Hider, SettingsTab::Commander, SettingsTab::Toolbar, SettingsTab::Width, SettingsTab::Templates] {
+            app.settings = Some(tab);
+            frame(&mut app, vec![]);
         }
-        rest = &after[end + close.len()..];
+        app.settings = None;
+        for c in editor::COMMANDS {
+            app.run(&ctx, c.id);
+            frame(&mut app, vec![]);
+        }
+        app.set.hide = [true; 8];
+        frame(&mut app, vec![]);
     }
 }
