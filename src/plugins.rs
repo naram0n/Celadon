@@ -4,7 +4,7 @@
 use eframe::egui::Color32;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub struct Plugin {
     pub id: String,
@@ -36,28 +36,19 @@ pub fn native(id: &str) -> Option<&'static str> {
     NATIVE.iter().find(|n| n.0 == id).map(|n| n.1)
 }
 
-/// Bundled plugins live in `plugins/` next to the program (or the project folder when run from `cargo run`).
-fn bundled_dir() -> Option<PathBuf> {
-    let beside_exe = std::env::current_exe().ok()?.parent()?.join("plugins");
-    if beside_exe.is_dir() {
-        return Some(beside_exe);
-    }
-    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
-    dev.is_dir().then_some(dev)
-}
+/// Names and descriptions of the original plugins, for the list in Settings.
+const KNOWN: &str = include_str!("plugins.json");
 
-/// Every plugin we know of: bundled manifests and ones in the vault, without those that are built in.
+/// Every plugin we know of: the ones above and those in the vault, without those that are built in.
 pub fn installed(vault: &Path) -> Vec<Plugin> {
+    let known: Vec<Value> = serde_json::from_str(KNOWN).unwrap_or_default();
+    let in_vault = std::fs::read_dir(vault.join(".obsidian").join("plugins")).into_iter().flatten().flatten();
     let mut out: Vec<Plugin> = Vec::new();
-    for dir in [bundled_dir(), Some(vault.join(".obsidian").join("plugins"))] {
-        let Some(Ok(entries)) = dir.map(std::fs::read_dir) else { continue };
-        for e in entries.flatten() {
-            let Some(m) = json(&e.path().join("manifest.json")) else { continue };
-            let get = |key: &str| m[key].as_str().unwrap_or("").to_string();
-            let id = get("id");
-            if !id.is_empty() && !BUILT_IN.contains(&id.as_str()) && !out.iter().any(|p| p.id == id) {
-                out.push(Plugin { name: get("name"), version: get("version"), author: get("author"), description: get("description"), id });
-            }
+    for m in known.into_iter().chain(in_vault.filter_map(|e| json(&e.path().join("manifest.json")))) {
+        let get = |key: &str| m[key].as_str().unwrap_or("").to_string();
+        let id = get("id");
+        if !id.is_empty() && !BUILT_IN.contains(&id.as_str()) && !out.iter().any(|p| p.id == id) {
+            out.push(Plugin { name: get("name"), version: get("version"), author: get("author"), description: get("description"), id });
         }
     }
     out.sort_by_key(|p| p.name.to_lowercase());
@@ -112,5 +103,7 @@ mod tests {
         assert_eq!(icons["N"], ("star".to_string(), None));
         assert_eq!(note_widths(&vault), HashMap::from([("N".to_string(), 67.0)]));
         assert!(sidebar_icons(Path::new("nowhere")).is_empty());
+        let known = installed(Path::new("nowhere"));
+        assert!(NATIVE.iter().all(|n| known.iter().any(|p| p.id == n.0 && !p.name.is_empty())));
     }
 }

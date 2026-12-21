@@ -1,7 +1,7 @@
 # Mechanics sheet
 
 Where the numbers and rules in this app come from. The original is an Electron app and its plugins are JavaScript, so sources
-are plugin files and function names instead of machine-code addresses. "Picture" is a screenshot of the original supplied by
+are plugin files and function names instead of machine-code addresses (in a vault: `.obsidian/plugins`). "Picture" is a screenshot of the original supplied by
 the owner (4K monitor at 150 % scaling; sizes below are in unscaled pixels). The same values are in `mechanics.json`.
 
 ## Window (picture)

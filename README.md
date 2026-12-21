@@ -16,7 +16,7 @@ Shortcuts: `Ctrl+N` new note, `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+E` edi
 
 ## Plugins
 
-The plugin features are written in Rust; the app does not run JavaScript. `plugins/` holds the original community plugins for reference and for the names in Settings; each keeps its authors' license. From a vault made with the original app, this app reads (and never changes) the custom sidebar icons and note widths. Its own settings live in `%APPDATA%/vault-notes`.
+The plugin features are written in Rust; the app does not run JavaScript. Settings lists the original plugins by name; their own code is not part of this project. From a vault made with the original app, this app reads (and never changes) the custom sidebar icons and note widths. Its own settings live in `%APPDATA%/vault-notes`.
 
 Warframe builds use the wiki data the Obsidian Graphs plugin saved in the vault (`wiki-cache.json`). Their pictures are downloaded from wiki.warframe.com with the system's `curl` the first time they are shown, then kept in `%APPDATA%/vault-notes/wiki-images`. Nothing else uses the network, and notes are never sent.
 

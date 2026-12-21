@@ -1,9 +1,0 @@
-{
-  "id": "obsidian-graphs",
-  "name": "Obsidian Graphs",
-  "version": "0.6.0",
-  "minAppVersion": "1.6.6",
-  "description": "Graphs (pie, scale, grid, Venn, nested circles, radar), Warframe build tables and Sankey diagrams in code blocks, with Edit and Notes views. Colors follow the vault theme.",
-  "author": "naramon",
-  "isDesktopOnly": false
-}
