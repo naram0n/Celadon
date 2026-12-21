@@ -43,8 +43,18 @@ picture; templates and workspaces were removed at the owner's request).
 - Radar: radius 450, 5 steps by default, fill 20 %.
 - Text turns dark on fills with luminance above 0.36 (`contrastText`).
 
+## Frame, editors and Warframe builds (`renderFrame`, `renderBuild`, `serialize`, `serializeBuild`, `styles.css`)
+
+- Sizes are shares of the frame width (`cqw` in the stylesheet): title 3.94 %, buttons 12.1 x 3.12 %, padding 3.75 %.
+- With readable line length off, blocks take 65 % of the width.
+- Build rows: cards 24.5 %, abilities 17.24 %, shards 15.39 % of the grid width; lines 0.27 %.
+- The build's Warframe is the one named in the block when it has one of the abilities, else the one with most of them (`buildFrame`).
+- Blocks are written back as the plugin writes them. A block with text the reader doesn't know is shown but not written.
+- The wiki data is read, not renewed; the original plugin does that.
+
 ## Sankey (`placeNodes`, `labelAnchor`, `curvedPath`, `DEFAULT_SETTINGS`)
 
+- Drawn in real pixels, at most as wide as the note. Notes (`// note:` lines) are in the Notes view.
 - Defaults: 500 x 500, flow opacity 0.45, curvature 0.1, spacing 100, label size 10, flows `#999999`, nodes `#888888`.
 - Node height share 50 %: largest gap = 0.5 x (height - most nodes) / (most nodes - 1), times spacing / 100.
 - Columns are centred on the nodes that feed them. The plugin's 25 further relaxation passes are not included.
@@ -60,6 +70,6 @@ picture; templates and workspaces were removed at the owner's request).
 ## Estimated
 
 - Scrolling: 120 pixels per wheel step, adjustable in Settings. Scroll bar 9 wide.
-- Warframe builds: text layout of our own; the plugin adds pictures from the game's wiki.
+- Fades and jumps: 0.05 seconds (egui: 0.2 and up to 0.3), at the owner's request.
 - Thumbnails: a placeholder card instead of the video's picture.
 - Light mode colors.

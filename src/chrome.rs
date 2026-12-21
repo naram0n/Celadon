@@ -25,33 +25,16 @@ fn parent(path: &str) -> &str {
 }
 
 /// Open a picture, PDF or other non-note file with the program the computer uses for it.
-fn open_outside(path: &std::path::Path) -> std::io::Result<()> {
+pub fn open_outside(path: &std::path::Path) -> std::io::Result<()> {
     let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     std::process::Command::new(opener).arg(path).spawn().map(|_| ())
 }
 
 impl App {
-    /// The top row: sidebar button, the sidebar's two tabs, then the note tabs.
+    /// The tabs above the note. The ribbon and the explorer beside them reach up to the top of the window.
     pub fn top_row(&mut self, ui: &mut egui::Ui) {
-        let p = pal();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let left = ui.max_rect().left();
-            ui.add_space(8.0);
-            if icons::button(ui, "sidebar", if self.left_open { "Collapse sidebar" } else { "Expand sidebar" }, 28.0, p.muted, p.hover, false).clicked() {
-                self.left_open = !self.left_open;
-            }
-            if self.left_open {
-                ui.add_space(left + 52.0 - ui.cursor().left());
-                let marks = self.loc == Loc::Bookmarks;
-                if icons::button(ui, "folder-open", "Explorer", 28.0, if marks { p.muted } else { p.text }, p.hover, !marks).clicked() && marks {
-                    self.set_loc(Loc::Folder(String::new()));
-                }
-                if self.set.is(F::Bookmarks) && icons::button(ui, "bookmark", "Bookmarks", 28.0, if marks { p.text } else { p.muted }, p.hover, marks).clicked() {
-                    self.set_loc(Loc::Bookmarks);
-                }
-                ui.add_space((left + if self.set.is(F::Ribbon) { 44.0 } else { 0.0 } + self.side_w - ui.cursor().left()).max(4.0));
-            }
             self.tab_bar(ui);
         });
     }

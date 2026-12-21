@@ -1,209 +1,17 @@
-//! Code-block plugins drawn in notes: the person's "Obsidian Graphs" plugin (graph-pie, graph-scale, graph-grid,
-//! graph-venn, graph-nested, graph-radar, radar-chart, sankey, sankeymatic, warframe-build), Color Palette
-//! (`palette`) and Thumbnails (`vid`). Layout numbers come from the plugin's own code; see MECHANICS.md.
+//! The drawings of the person's "Obsidian Graphs" plugin (pie, scale, grid, Venn, nested circles, radar), Color Palette
+//! (`palette`) and Thumbnails (`vid`). `blocks` draws the frame around the graphs and their editors. Layout numbers come from the plugin's own code; see MECHANICS.md.
 
-use crate::{accent, icons, pal, Pal};
+use crate::yaml::{number, Y};
+use crate::{accent, icons, Pal};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 
 /// Graph area in the plugin's mockup units.
-const W: f32 = 1702.8;
-const H: f32 = 1290.0;
-const PIE_COLORS: [&str; 12] = ["#9fc5d5", "#d39399", "#ccd88a", "#9eda86", "#b8a6d9", "#e8b88e", "#8fd3c4", "#e3a6c9", "#a8b6e0", "#d9c68f", "#c4c4c4", "#f0a3a3"];
+pub const W: f32 = 1702.8;
+pub const H: f32 = 1290.0;
+pub const PIE_COLORS: [&str; 12] = ["#9fc5d5", "#d39399", "#ccd88a", "#9eda86", "#b8a6d9", "#e8b88e", "#8fd3c4", "#e3a6c9", "#a8b6e0", "#d9c68f", "#c4c4c4", "#f0a3a3"];
 const RADAR_COLORS: [&str; 7] = ["#4e79a7", "#e15759", "#59a14f", "#f28e2b", "#b07aa1", "#edc948", "#76b7b2"];
 
 pub const LANGS: [&str; 12] = ["graph-pie", "graph-scale", "graph-grid", "graph-venn", "graph-nested", "graph-radar", "radar-chart", "sankey", "sankeymatic", "warframe-build", "palette", "vid"];
-
-/// Draw a plugin code block; false when `lang` isn't one of ours.
-pub fn block(ui: &mut egui::Ui, lang: &str, src: &str) -> bool {
-    if !LANGS.contains(&lang) {
-        return false;
-    }
-    let p = pal();
-    match lang {
-        "sankey" | "sankeymatic" => frame(ui, &p, |ui| crate::sankey::draw(ui, &p, src)),
-        "warframe-build" => frame(ui, &p, |ui| warframe(ui, &p, &parse_yaml(src))),
-        "palette" => palette(ui, &p, src),
-        "vid" => video(ui, &p, src),
-        _ => {
-            let kind = lang.trim_start_matches("graph-").replace("-chart", "");
-            let y = parse_yaml(src);
-            frame(ui, &p, |ui| {
-                titles(ui, &p, &y);
-                let w = ui.available_width();
-                let k = w / W;
-                match kind.as_str() {
-                    "pie" => pie(ui, &p, &y, k),
-                    "scale" => scale(ui, &p, &y, k),
-                    "grid" => grid(ui, &p, &y, k),
-                    "venn" => venn(ui, &p, &y, k),
-                    "nested" => nested(ui, &p, &y, k),
-                    _ => radar(ui, &p, &y, k),
-                }
-            });
-        }
-    }
-    true
-}
-
-fn frame(ui: &mut egui::Ui, p: &Pal, add: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(6.0);
-    let pad = (ui.available_width() * 0.0375) as i8;
-    egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).inner_margin(pad.max(8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        add(ui);
-    });
-    ui.add_space(6.0);
-}
-
-fn titles(ui: &mut egui::Ui, p: &Pal, y: &Y) {
-    let w = ui.available_width();
-    if let Some(t) = y.str("title") {
-        ui.label(egui::RichText::new(t).font(crate::bold((w * 0.0394).max(16.0))).color(p.text));
-    }
-    if let Some(t) = y.str("subtitle") {
-        ui.label(egui::RichText::new(t).font(crate::bold((w * 0.0131).max(11.0))).color(p.faint));
-    }
-}
-
-// ---------------------------------------------------------------- YAML (the small subset the blocks use)
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Y {
-    S(String),
-    L(Vec<Y>),
-    M(Vec<(String, Y)>),
-}
-
-impl Y {
-    pub fn get(&self, key: &str) -> Option<&Y> {
-        match self {
-            Y::M(m) => m.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-    pub fn str(&self, key: &str) -> Option<&str> {
-        match self.get(key) {
-            Some(Y::S(s)) if !s.trim().is_empty() => Some(s.trim()),
-            _ => None,
-        }
-    }
-    pub fn text(&self) -> Option<&str> {
-        match self {
-            Y::S(s) if !s.trim().is_empty() => Some(s.trim()),
-            _ => None,
-        }
-    }
-    pub fn num(&self, key: &str) -> Option<f32> {
-        self.str(key).and_then(|s| s.replace(',', ".").parse().ok())
-    }
-    pub fn list(&self, key: &str) -> Vec<Y> {
-        match self.get(key) {
-            Some(Y::L(l)) => l.clone(),
-            Some(Y::S(s)) if !s.trim().is_empty() => vec![Y::S(s.clone())],
-            _ => Vec::new(),
-        }
-    }
-    /// Name of a list item: a plain string, or its `name` / `label`.
-    pub fn name(&self) -> Option<&str> {
-        self.text().or_else(|| self.str("name")).or_else(|| self.str("label"))
-    }
-    pub fn label(&self) -> Option<&str> {
-        self.text().or_else(|| self.str("label")).or_else(|| self.str("name"))
-    }
-}
-
-pub fn parse_yaml(src: &str) -> Y {
-    let mut lines: Vec<(usize, String)> = src
-        .lines()
-        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-        .map(|l| (l.len() - l.trim_start().len(), l.trim().to_string()))
-        .collect();
-    let mut i = 0;
-    let ind = lines.first().map(|l| l.0).unwrap_or(0);
-    block_at(&mut lines, &mut i, ind)
-}
-
-fn block_at(lines: &mut Vec<(usize, String)>, i: &mut usize, ind: usize) -> Y {
-    if *i < lines.len() && lines[*i].1.starts_with('-') {
-        let mut out = Vec::new();
-        while *i < lines.len() && lines[*i].0 == ind && lines[*i].1.starts_with('-') {
-            let rest = lines[*i].1[1..].trim().to_string();
-            if rest.is_empty() {
-                *i += 1;
-                if *i < lines.len() && lines[*i].0 > ind {
-                    let child = lines[*i].0;
-                    out.push(block_at(lines, i, child));
-                } else {
-                    out.push(Y::S(String::new()));
-                }
-            } else if key_value(&rest).is_some() {
-                // "- key: v" starts a map whose keys sit two columns further in.
-                lines[*i] = (ind + 2, rest);
-                out.push(block_at(lines, i, ind + 2));
-            } else {
-                out.push(scalar(&rest));
-                *i += 1;
-            }
-        }
-        return Y::L(out);
-    }
-    let mut map = Vec::new();
-    while *i < lines.len() && lines[*i].0 == ind && !lines[*i].1.starts_with('-') {
-        let line = lines[*i].1.clone();
-        *i += 1;
-        let Some((k, v)) = key_value(&line) else { continue };
-        let val = if v == "|" || v == ">" {
-            let mut text = Vec::new();
-            while *i < lines.len() && lines[*i].0 > ind {
-                text.push(lines[*i].1.clone());
-                *i += 1;
-            }
-            Y::S(text.join(if v == "|" { "\n" } else { " " }))
-        } else if !v.is_empty() {
-            scalar(v)
-        } else if *i < lines.len() && (lines[*i].0 > ind || (lines[*i].0 == ind && lines[*i].1.starts_with('-'))) {
-            let child = lines[*i].0;
-            block_at(lines, i, child)
-        } else {
-            Y::S(String::new())
-        };
-        map.push((k.to_string(), val));
-    }
-    Y::M(map)
-}
-
-fn key_value(line: &str) -> Option<(&str, &str)> {
-    if line.starts_with('"') || line.starts_with('[') {
-        return None;
-    }
-    // Keys in these blocks are single words; "Amber: +50%" in a list stays text.
-    let (k, v) = match line.strip_suffix(':') {
-        Some(k) => (k, ""),
-        None => line.split_once(": ")?,
-    };
-    (!k.trim().contains(' ')).then_some((k.trim(), v.trim()))
-}
-
-fn scalar(v: &str) -> Y {
-    let v = v.trim();
-    if let Some(inner) = v.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
-        return Y::L(inner.split(',').filter(|s| !s.trim().is_empty()).map(scalar).collect());
-    }
-    if let Some(inner) = v.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
-        return Y::M(inner.split(',').filter_map(|kv| kv.split_once(':')).map(|(k, v)| (unquote(k), scalar(v))).collect());
-    }
-    Y::S(unquote(v))
-}
-
-fn unquote(v: &str) -> String {
-    let v = v.trim();
-    for q in ['"', '\''] {
-        if v.len() >= 2 && v.starts_with(q) && v.ends_with(q) {
-            return v[1..v.len() - 1].replace("\\\"", "\"");
-        }
-    }
-    v.to_string()
-}
 
 // ---------------------------------------------------------------- colors and drawing helpers
 
@@ -240,7 +48,7 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 /// Text that reads on top of `c` (the plugin's contrast rule: luminance above 0.36 gets dark text).
-fn contrast(c: Color32) -> Color32 {
+pub fn contrast(c: Color32) -> Color32 {
     let lin = |v: u8| {
         let v = v as f32 / 255.0;
         if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
@@ -250,13 +58,13 @@ fn contrast(c: Color32) -> Color32 {
 }
 
 /// Fill colors from the plugin's stylesheet: text color mixed into the background.
-fn og_line(p: &Pal) -> Color32 {
+pub fn og_line(p: &Pal) -> Color32 {
     mix(p.bg, p.text, 0.25)
 }
-fn og_fill(p: &Pal) -> Color32 {
+pub fn og_fill(p: &Pal) -> Color32 {
     mix(p.bg, p.text, 0.10)
 }
-fn og_fill2(p: &Pal) -> Color32 {
+pub fn og_fill2(p: &Pal) -> Color32 {
     mix(p.bg, p.text, 0.025)
 }
 
@@ -293,6 +101,16 @@ fn label_size(k: f32) -> f32 {
     (48.0 * k).max(10.0)
 }
 
+/// A round spot in a graph that can be clicked.
+fn spot(ui: &egui::Ui, at: Pos2, r: f32, id: impl std::hash::Hash + std::fmt::Debug, label: &str) -> egui::Response {
+    let resp = ui.interact(Rect::from_center_size(at, Vec2::splat(r * 2.0)), ui.scope_id().with(id), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if resp.hovered() {
+        ui.painter().circle_stroke(at, r + 1.0, Stroke::new(2.0, accent()));
+    }
+    resp
+}
+
 pub fn empty(ui: &mut egui::Ui, p: &Pal, msg: &str) {
     ui.add_space(12.0);
     ui.vertical_centered(|ui| ui.label(egui::RichText::new(msg).color(p.faint)));
@@ -301,7 +119,7 @@ pub fn empty(ui: &mut egui::Ui, p: &Pal, msg: &str) {
 
 // ---------------------------------------------------------------- pie (3D)
 
-fn round_percents(vals: &[f32]) -> Vec<u32> {
+pub fn round_percents(vals: &[f32]) -> Vec<u32> {
     let total: f32 = vals.iter().sum();
     if total <= 0.0 {
         return vec![0; vals.len()];
@@ -321,7 +139,7 @@ fn round_percents(vals: &[f32]) -> Vec<u32> {
     out
 }
 
-fn pie(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
+pub fn pie(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
     let segs: Vec<Y> = y.list("segments").into_iter().take(12).collect();
     if segs.is_empty() {
         return empty(ui, p, "No segments.");
@@ -426,10 +244,13 @@ fn pie(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
 
 // ---------------------------------------------------------------- scale
 
-fn scale(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
+/// Returns true when a click changed a value (only while `edit`).
+pub fn scale(ui: &mut egui::Ui, p: &Pal, y: &mut Y, k: f32, edit: bool) -> bool {
+    let mut changed = false;
     let lines: Vec<Y> = y.list("lines").into_iter().take(12).collect();
     if lines.is_empty() {
-        return empty(ui, p, "No lines.");
+        empty(ui, p, "No lines.");
+        return false;
     }
     let s = (y.num("steps").unwrap_or(8.0).round() as i32).clamp(2, 15);
     let sp = if s <= 8 { 111.0 } else { 777.0 / (s - 1) as f32 };
@@ -438,10 +259,9 @@ fn scale(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
     let x0 = W / 2.0 - span / 2.0;
     let gap = 180.0;
     let blk = (lines.len() - 1) as f32 * gap;
-    // Shorter than the plugin's full frame: only the band the lines use.
-    let (top, bottom) = (577.0 - blk / 2.0 - 120.0, 577.0 + blk / 2.0 + 120.0);
-    let (pa, pt) = canvas(ui, k, top, bottom);
-    let y0 = 577.0 - blk / 2.0;
+    let height = H.max(blk + 400.0);
+    let (pa, pt) = canvas(ui, k, 0.0, height);
+    let y0 = if height == H { 577.0 } else { height / 2.0 } - blk / 2.0;
     let fs = label_size(k);
     for (li, ln) in lines.iter().enumerate() {
         let yy = y0 + li as f32 * gap;
@@ -458,6 +278,10 @@ fn scale(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
             } else {
                 pa.circle_stroke(ctr, r * k, st);
             }
+            if edit && spot(ui, ctr, r * k, ("step", li, j), &format!("Step {}", j + 1)).clicked() {
+                y.items("lines")[li].set("value", Y::S(if v == Some(j + 1) { String::new() } else { (j + 1).to_string() }));
+                changed = true;
+            }
         }
         let lx = x0 - r - 66.0;
         let rx2 = x0 + span + r + 66.0;
@@ -468,6 +292,7 @@ fn scale(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
             text(&pa, pt(rx2, yy), t, fs, p.text, 0.0, 0.5, (W - rx2 - 10.0) * k);
         }
     }
+    changed
 }
 
 // ---------------------------------------------------------------- grid
@@ -493,7 +318,7 @@ fn cell_icon(pa: &egui::Painter, r: Rect, name: &str, c: Color32) {
     }
 }
 
-fn icon_alias(s: &str) -> Option<&'static str> {
+pub fn icon_alias(s: &str) -> Option<&'static str> {
     Some(match s.trim().to_lowercase().as_str() {
         "check" | "tick" | "yes" | "✓" | "✔" => "check",
         "cross" | "x" | "no" | "✗" | "✕" => "cross",
@@ -503,7 +328,8 @@ fn icon_alias(s: &str) -> Option<&'static str> {
     })
 }
 
-fn grid(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
+pub fn grid(ui: &mut egui::Ui, p: &Pal, y: &mut Y, k: f32, edit: bool) -> bool {
+    let mut changed = false;
     let mut cols: Vec<String> = y.list("columns").iter().take(10).map(|c| c.name().unwrap_or("").to_string()).collect();
     let mut rows: Vec<String> = y.list("rows").iter().take(10).map(|c| c.name().unwrap_or("").to_string()).collect();
     let cells: Vec<Vec<Y>> = y.list("cells").into_iter().take(10).map(|r| if let Y::L(l) = r { l.into_iter().take(10).collect() } else { vec![r] }).collect();
@@ -514,7 +340,10 @@ fn grid(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
     let s = 417.0_f32.min(1150.0 / n as f32).min(1050.0 / m as f32);
     let fs = label_size(k);
     let head = 64.0 + fs / k * 1.3;
-    let (pa, pt) = canvas(ui, k, -head - 20.0, m as f32 * s + 40.0);
+    // In the middle of the graph area, a little above the center (46 units, as in the plugin).
+    let gh = head + m as f32 * s;
+    let above = head + ((H - gh - 46.0) / 2.0).max(20.0);
+    let (pa, pt) = canvas(ui, k, -above, (H - above).max(m as f32 * s + 40.0));
     let gx = (W - n as f32 * s) / 2.0;
     let line = og_line(p);
     for (j, c) in cols.iter().enumerate() {
@@ -531,9 +360,14 @@ fn grid(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
             }
             let fg = cell.and_then(item_color).or(fill.map(contrast)).unwrap_or(p.text);
             let icon = cell.and_then(|c| c.str("icon")).and_then(icon_alias);
+            if edit {
+                if let Some(Y::L(row)) = y.items("cells").get_mut(i) {
+                    changed |= row.get_mut(j).is_some_and(|c| edit_cell(ui, r, c, icon, fg, (48.0_f32.min(s * 0.115) * k).max(9.0), (i, j)));
+                }
+            }
             if let Some(ic) = icon {
                 cell_icon(&pa, r, ic, fg);
-            } else if let Some(t) = cell.and_then(|c| c.text().or_else(|| c.str("text"))) {
+            } else if let Some(t) = cell.filter(|_| !edit).and_then(|c| c.text().or_else(|| c.str("text"))) {
                 text(&pa, r.center(), t, (48.0_f32.min(s * 0.115) * k).max(9.0), fg, 0.5, 0.5, r.width() - 8.0);
             }
             pa.rect_stroke(r, 0.0, Stroke::new((2.0 * k).max(1.0), line), egui::StrokeKind::Middle);
@@ -541,6 +375,44 @@ fn grid(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
     }
     let outer = Rect::from_min_max(pt(gx, 0.0), pt(gx + n as f32 * s, m as f32 * s));
     pa.rect_stroke(outer, 12.0 * k, Stroke::new((4.0 * k).max(1.0), line), egui::StrokeKind::Middle);
+    changed
+}
+
+/// One box while editing: type in it, or pick an icon and colors in its menu.
+fn edit_cell(ui: &mut egui::Ui, r: Rect, c: &mut Y, icon: Option<&str>, fg: Color32, size: f32, at: (usize, usize)) -> bool {
+    let mut changed = false;
+    if icon.is_none() {
+        let input = egui::TextEdit::singleline(c.field("text")).id(ui.scope_id().with(("cell", at))).frame(egui::Frame::NONE).font(FontId::proportional(size)).text_color(fg).align(egui::Align2::CENTER_CENTER).hint_text("Text");
+        let at = Rect::from_center_size(r.center(), Vec2::new(r.width() * 0.86, size * 1.4));
+        changed = ui.new_child(egui::UiBuilder::new().max_rect(at)).add(input.margin(egui::Margin::ZERO).desired_width(at.width())).changed();
+    }
+    let b = Rect::from_min_size(r.right_top() + Vec2::new(-24.0, 4.0), Vec2::splat(20.0));
+    let more = ui.interact(b, ui.scope_id().with(("cell-menu", at)), egui::Sense::click());
+    more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Box options: text, icon, colors"));
+    if more.hovered() {
+        ui.painter().rect_filled(b, 4.0, crate::pal().hover);
+    }
+    icons::paint(ui.painter(), b.shrink(3.0), "more-horizontal", fg);
+    egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        for (key, name) in [("", "Text"), ("check", "Check mark"), ("cross", "Cross"), ("dot", "Dot"), ("dash", "Dash")] {
+            if ui.selectable_label(icon.unwrap_or("") == key, name).clicked() {
+                *c.field("icon") = key.into();
+                if !key.is_empty() {
+                    c.field("text").clear();
+                }
+                changed = true;
+                ui.close();
+            }
+        }
+        ui.separator();
+        for (key, name, def) in [("color", "Text or icon color", fg), ("fill", "Box color", crate::pal().bg)] {
+            ui.horizontal(|ui| {
+                changed |= crate::blocks::color_field(ui, c.field(key), def);
+                ui.label(name);
+            });
+        }
+    });
+    changed
 }
 
 // ---------------------------------------------------------------- Venn and nested circles
@@ -704,7 +576,7 @@ fn label_spots(sh: &[Ell]) -> Vec<(u32, f32, f32, f32)> {
         .collect()
 }
 
-fn venn(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
+pub fn venn(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
     let circles: Vec<Y> = y.list("circles").into_iter().take(4).collect();
     let n = circles.len();
     if n == 0 {
@@ -756,7 +628,7 @@ fn venn(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
     }
 }
 
-fn nested(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
+pub fn nested(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
     let circles: Vec<Y> = y.list("circles").into_iter().take(6).collect();
     let n = circles.len();
     if n == 0 {
@@ -792,12 +664,19 @@ fn nested(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
 
 // ---------------------------------------------------------------- radar
 
-fn radar(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
+/// The color of radar shape `k` when it has none of its own: the first is the text color.
+pub fn radar_color(p: &Pal, k: usize) -> Color32 {
+    if k == 0 { p.text } else { color(RADAR_COLORS[(k - 1) % 7]).unwrap() }
+}
+
+/// `edit`: the shape whose values the dots on the axes set.
+pub fn radar(ui: &mut egui::Ui, p: &Pal, y: &mut Y, k: f32, edit: Option<usize>) -> bool {
+    let mut changed = false;
     let steps = (y.num("steps").unwrap_or(5.0).round() as i32).clamp(2, 10) as f32;
     let raw_axes = y.list("axes");
     let mut axes: Vec<String> = raw_axes.iter().take(12).map(|a| a.label().unwrap_or("").to_string()).collect();
     let shapes: Vec<(Option<String>, Option<Color32>, Vec<f32>)> = if !y.list("shapes").is_empty() {
-        y.list("shapes").iter().take(8).map(|s| (s.name().map(String::from), item_color(s), s.list("values").iter().map(|v| v.text().and_then(|t| t.parse().ok()).unwrap_or(0.0)).collect())).collect()
+        y.list("shapes").iter().take(8).map(|s| (s.name().map(String::from), item_color(s), s.list("values").iter().map(|v| v.text().and_then(number).unwrap_or(0.0)).collect())).collect()
     } else {
         // Older blocks keep the values in the axes.
         vec![(None, y.str("color").and_then(color), raw_axes.iter().map(|a| a.num("value").unwrap_or(0.0)).collect())]
@@ -824,7 +703,7 @@ fn radar(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
         let q = at(0, st as f32 / steps * r);
         text(&pa, q + Vec2::new(20.0 * k, 0.0), &st.to_string(), fs * 0.6, p.faint, 0.0, 0.5, 80.0);
     }
-    let shape_color = |k2: usize, c: Option<Color32>| c.unwrap_or_else(|| if k2 == 0 { p.text } else { color(RADAR_COLORS[(k2 - 1) % 7]).unwrap() });
+    let shape_color = |k2: usize, c: Option<Color32>| c.unwrap_or_else(|| radar_color(p, k2));
     for (k2, (_, c, vals)) in shapes.iter().enumerate() {
         let c = shape_color(k2, *c);
         let pts: Vec<Pos2> = (0..n).map(|i| at(i, vals.get(i).copied().unwrap_or(0.0).clamp(0.0, steps).round() / steps * r)).collect();
@@ -852,66 +731,26 @@ fn radar(ui: &mut egui::Ui, p: &Pal, y: &Y, k: f32) {
             x = rct.right() + fs;
         }
     }
-}
-
-
-// ---------------------------------------------------------------- Warframe build (text only: the plugin pulls pictures from the game's wiki)
-
-fn warframe(ui: &mut egui::Ui, p: &Pal, y: &Y) {
-    titles(ui, p, y);
-    let slot = |ui: &mut egui::Ui, kind: &str, name: Option<&str>| {
-        egui::Frame::new().fill(og_fill2(p)).stroke(Stroke::new(1.0, p.border)).corner_radius(4.0).inner_margin(8.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(kind).size(10.0).color(p.faint));
-            ui.label(egui::RichText::new(name.unwrap_or("Empty")).size(13.0).color(if name.is_some() { p.text } else { p.faint }));
-        });
-    };
-    let row = |ui: &mut egui::Ui, items: Vec<(String, Option<String>)>| {
-        ui.columns(items.len().max(1), |cols| {
-            for (c, (kind, name)) in cols.iter_mut().zip(items) {
-                slot(c, &kind, name.as_deref());
+    if let Some(act) = edit {
+        let c = shape_color(act, shapes.get(act).and_then(|s| s.1));
+        for i in 0..n {
+            for st in 1..=steps as i32 {
+                let q = at(i, st as f32 / steps * r);
+                let on = shapes.get(act).and_then(|s| s.2.get(i)).is_some_and(|v| v.round() as i32 == st);
+                pa.circle(q, if on { 17.0 } else { 11.0 } * k, if on { c } else { p.bg }, Stroke::new((2.5 * k).max(1.0), c));
+                let hit = spot(ui, q, 34.0_f32.min(r / steps * 0.48) * k, ("dot", i, st), &format!("{}: {st}", axes[i]));
+                if hit.clicked() || hit.secondary_clicked() {
+                    if let Some(v) = y.items("shapes").get_mut(act).and_then(|s| s.items("values").get_mut(i)) {
+                        *v.own() = if on || hit.secondary_clicked() { 0 } else { st }.to_string();
+                        changed = true;
+                    }
+                }
             }
-        });
-    };
-    ui.label(egui::RichText::new(y.str("warframe").unwrap_or("Warframe")).font(crate::bold(18.0)).color(p.text));
-    ui.add_space(4.0);
-    row(ui, vec![("Aura".into(), y.str("aura").map(String::from)), ("Exilus".into(), y.str("exilus").map(String::from))]);
-    ui.add_space(4.0);
-    let mods: Vec<Option<String>> = (0..8).map(|i| y.list("mods").get(i).and_then(|m| m.text()).map(String::from)).collect();
-    for half in mods.chunks(4) {
-        row(ui, half.iter().enumerate().map(|(_, m)| ("Mod".to_string(), m.clone())).collect());
-        ui.add_space(4.0);
-    }
-    let arc: Vec<(String, Option<String>)> = (0..2).map(|i| ("Arcane".to_string(), y.list("arcanes").get(i).and_then(|m| m.text()).map(String::from))).collect();
-    row(ui, arc);
-    ui.add_space(4.0);
-    let ab: Vec<(String, Option<String>)> = y.list("abilities").iter().take(4).enumerate().map(|(i, a)| (format!("Ability {}", i + 1), a.text().map(String::from))).collect();
-    if !ab.is_empty() {
-        row(ui, ab);
-        ui.add_space(4.0);
-    }
-    for s in y.list("shards") {
-        if let Some(t) = s.text() {
-            let (kind, effect) = t.split_once(':').unwrap_or((t, ""));
-            let tint = match kind.trim().trim_start_matches("Tauforged ").to_lowercase().as_str() {
-                "crimson" => Color32::from_rgb(214, 70, 70),
-                "amber" => Color32::from_rgb(230, 170, 60),
-                "azure" => Color32::from_rgb(70, 140, 230),
-                "violet" => Color32::from_rgb(160, 90, 220),
-                "topaz" => Color32::from_rgb(230, 130, 50),
-                "emerald" => Color32::from_rgb(70, 190, 110),
-                _ => p.muted,
-            };
-            ui.horizontal_wrapped(|ui| {
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
-                ui.painter().add(Shape::convex_polygon(vec![r.center_top(), r.right_center(), r.center_bottom(), r.left_center()], tint, Stroke::NONE));
-                ui.label(egui::RichText::new(kind.trim()).font(crate::bold(14.0)).color(p.text));
-                ui.label(egui::RichText::new(effect.trim()).color(p.muted));
-            });
         }
     }
-    ui.label(egui::RichText::new("Mod and ability pictures come from the game's wiki in the original plugin; this build shows names only.").size(10.0).color(p.faint));
+    changed
 }
+
 
 // ---------------------------------------------------------------- Color Palette and Thumbnails
 
@@ -925,7 +764,7 @@ pub fn palette_colors(src: &str) -> Vec<(String, Color32)> {
         .collect()
 }
 
-fn palette(ui: &mut egui::Ui, p: &Pal, src: &str) {
+pub fn palette(ui: &mut egui::Ui, p: &Pal, src: &str) {
     let cols = palette_colors(src);
     if cols.is_empty() {
         return empty(ui, p, "No colors. List hex codes like #ff8800, #3366ff.");
@@ -947,7 +786,7 @@ fn palette(ui: &mut egui::Ui, p: &Pal, src: &str) {
     ui.add_space(4.0);
 }
 
-fn video(ui: &mut egui::Ui, p: &Pal, src: &str) {
+pub fn video(ui: &mut egui::Ui, p: &Pal, src: &str) {
     let url = src.lines().map(str::trim).find(|l| l.starts_with("http")).unwrap_or("").to_string();
     ui.add_space(4.0);
     let w = ui.available_width().min(480.0);
@@ -967,22 +806,6 @@ fn video(ui: &mut egui::Ui, p: &Pal, src: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn yaml_reads_the_plugin_blocks() {
-        let y = parse_yaml("title: awd\nsteps: 5\naxes:\n  - Var 1\n  - Var 2\nshapes:\n  - name: Test 1\n    color: \"#ff4000\"\n    values: [1, 3, 5]\n  - name: test 2\n    values: [5, 5]\n");
-        assert_eq!(y.str("title"), Some("awd"));
-        assert_eq!(y.num("steps"), Some(5.0));
-        assert_eq!(y.list("axes").len(), 2);
-        let s = y.list("shapes");
-        assert_eq!(s[0].str("color"), Some("#ff4000"));
-        assert_eq!(s[0].list("values").len(), 3);
-        assert_eq!(s[1].name(), Some("test 2"));
-        let g = parse_yaml("cells:\n  - [Edit Text, {icon: check}]\n  - [x, '']\n");
-        assert_eq!(g.list("cells").len(), 2);
-        let v = parse_yaml("overlaps:\n- sets: [1, 2]\n  label: Value C\n");
-        assert_eq!(v.list("overlaps")[0].label(), Some("Value C"));
-    }
 
     #[test]
     fn pie_percents_add_to_100() {

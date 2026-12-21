@@ -36,6 +36,9 @@ fn script(name: &str) -> &'static str {
         "arrow-right" => "M 5 12 L 19 12 M 12 5 L 19 12 L 12 19",
         "book-open" => "M 12 7 L 12 21 M 12 7 A 8 7 4 0 -90 L 3 3 L 2 4 L 2 17 L 3 18 L 9 18 A 9 21 3 -90 0 M 12 7 A 16 7 4 180 270 L 21 3 L 22 4 L 22 17 L 21 18 L 15 18 A 15 21 3 270 180",
         "pencil" => "M 17 3 L 21 7 L 7.5 20.5 L 2 22 L 3.5 16.5 Z M 15 5 L 19 9",
+        "more-horizontal" => "D 5 12 1.5 D 12 12 1.5 D 19 12 1.5",
+        "trash" => "M 3 6 L 21 6 M 19 6 L 19 20 A 17 20 2 0 90 L 7 22 A 7 20 2 90 180 L 5 6 M 8 6 L 8 3 L 16 3 L 16 6",
+        "rotate-ccw" => "A 12 12 9 200 500 M 3 3 L 3 9 L 9 9",
         "more-vertical" => "D 12 5 1.5 D 12 12 1.5 D 12 19 1.5",
         "chevrons-up-down" => "M 7 15 L 12 20 L 17 15 M 7 9 L 12 4 L 17 9",
         "help" => "C 12 12 10 M 9.1 9 A 12 10 3 200 390 L 12 13 L 12 13.6 D 12 17 1.1",
@@ -171,7 +174,7 @@ pub fn button(ui: &mut egui::Ui, name: &str, label: &str, size: f32, color: Colo
 mod tests {
     #[test]
     fn every_script_parses() {
-        let used = crate::editor::COMMANDS.iter().map(|c| c.icon).chain(["sidebar", "folder-open", "clock", "chevron-right", "more-vertical", "scan-eye", "heading-n", "box", "text-code", "help", "star", "goal", "lightbulb", "sticky-note", "martini", "pencil-line"]);
+        let used = crate::editor::COMMANDS.iter().map(|c| c.icon).chain(["sidebar", "folder-open", "clock", "chevron-right", "more-vertical", "more-horizontal", "trash", "rotate-ccw", "scan-eye", "heading-n", "box", "text-code", "help", "star", "goal", "lightbulb", "sticky-note", "martini", "pencil-line"]);
         for name in used {
             let s = super::script(name);
             assert_ne!(s, super::script("missing"), "{name} has no drawing");

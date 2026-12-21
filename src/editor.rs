@@ -22,6 +22,7 @@ pub const COMMANDS: &[Cmd] = &[
     c("app:readable", "Toggle readable line length", "ruler"),
     c("app:theme", "Toggle light and dark mode", "sun"),
     c("app:bionic", "Toggle bionic reading", "eye-off"),
+    c("app:sidebar", "Toggle left sidebar", "sidebar"),
     c("app:reveal", "Reveal active file in navigation", "crosshair"),
     c("app:home", "Home tab: Open new Home tab", "martini"),
     c("app:settings", "Open settings", "settings"),

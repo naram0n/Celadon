@@ -1,21 +1,18 @@
 //! Reading view: Markdown with wiki-links, tables, callouts, the Editing Toolbar's HTML marks, plugin code blocks,
 //! icon shortcodes (Icon Shortcodes) and Bionic Reading.
 
-use crate::{accent, bold, graphs, icons, line, pal};
+use crate::pictures::{self, Pic, Source};
+use crate::{accent, blocks, bold, graphs, icons, line, pal};
 use eframe::egui::{self, Color32, FontFamily, Rect, RichText, Stroke, Vec2};
 use std::ops::Range;
 
+#[derive(Clone, Copy)]
 pub struct Md {
     pub size: f32,
     /// Share of each long word that Bionic Reading bolds; None = off.
     pub bionic: Option<f32>,
     pub icons: bool,
     pub plugins: bool,
-}
-
-/// Markdown for small places (Sankey notes): no plugin blocks, no bionic reading.
-pub fn markdown_lines(ui: &mut egui::Ui, text: &str, size: f32) {
-    render(ui, text, &Md { size, bionic: None, icons: true, plugins: false }, &mut None, &mut None);
 }
 
 fn heading(t: &str) -> Option<(usize, &str)> {
@@ -88,7 +85,15 @@ pub fn render(ui: &mut egui::Ui, text: &str, o: &Md, clicked: &mut Option<String
                 k += 1;
             }
             k += 1;
-            if !(o.plugins && graphs::block(ui, &lang, &src)) {
+            if o.plugins && blocks::handles(&lang) {
+                // Inside a quote: shown, but not changed here.
+                let look = blocks::Look { id: ui.scope_id().with(("graph", k)), wide: false, edit: false, md: *o };
+                blocks::show(ui, &lang, src.trim_end(), &look, clicked);
+            } else if o.plugins && lang == "palette" {
+                graphs::palette(ui, &p, &src);
+            } else if o.plugins && lang == "vid" {
+                graphs::video(ui, &p, &src);
+            } else {
                 egui::Frame::new().fill(p.panel).inner_margin(10.0).corner_radius(4.0).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(RichText::new(src.trim_end()).monospace().size(body - 2.0).color(p.text));
@@ -265,6 +270,8 @@ enum Piece {
     Code(String),
     Math(String),
     Link(String, String),
+    /// A picture of the vault and what stands after its "|".
+    Image(String, String),
     Url(String, String),
     Tag(String),
     Icon(String),
@@ -291,7 +298,7 @@ fn pieces(text: &str, icons_on: bool) -> Vec<Piece> {
                 let inner = &rest[s..s + e];
                 let target = inner.split('|').next().unwrap().split('#').next().unwrap().trim().to_string();
                 let label = inner.split('|').nth(1).unwrap_or(inner).trim().to_string();
-                out.push(Piece::Link(target, label));
+                out.push(if s == 3 && pictures::is_picture(&target) { Piece::Image(target, label) } else { Piece::Link(target, label) });
                 rest = &rest[s + e + 2..];
                 continue;
             }
@@ -409,6 +416,40 @@ fn fam(b: bool, i: bool) -> FontFamily {
     }
 }
 
+/// An embedded picture: at its own size or the one asked for, never wider than the note. A picture that can't be shown is a link.
+fn image(ui: &mut egui::Ui, target: &str, spec: &str, text: f32, clicked: &mut Option<String>) {
+    let p = pal();
+    let pic = match pictures::find(target) {
+        Some(path) => pictures::get(ui.ctx(), Source::File(path), 2048, false),
+        None => {
+            ui.label(RichText::new(format!("{target} isn't in this vault")).size(text).color(p.faint));
+            return;
+        }
+    };
+    match pic {
+        Pic::Ready(t) => {
+            let own = t.resolution_vec2();
+            let mut size = match pictures::size(spec) {
+                Some((w, Some(h))) => Vec2::new(w, h),
+                Some((w, None)) => Vec2::new(w, w * own.y / own.x),
+                None => own,
+            };
+            size *= (ui.max_rect().width() / size.x).min(1.0);
+            let r = ui.add(egui::Image::new((t.id(), size)));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, target));
+        }
+        Pic::Loading => {
+            ui.label(RichText::new("Loading picture...").size(text).color(p.faint));
+        }
+        Pic::Failed => {
+            let r = ui.add(egui::Label::new(RichText::new(target).size(text).color(accent()).underline()).sense(egui::Sense::click()));
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                *clicked = Some(target.into());
+            }
+        }
+    }
+}
+
 /// Inline Markdown as one widget per word, so lines wrap. Bionic Reading bolds the start of plain words.
 fn inline(ui: &mut egui::Ui, text: &str, size: f32, heading: bool, o: &Md, clicked: &mut Option<String>) {
     let p = pal();
@@ -464,6 +505,7 @@ fn inline(ui: &mut egui::Ui, text: &str, size: f32, heading: bool, o: &Md, click
             Piece::Math(s) => {
                 ui.label(RichText::new(s).size(size).family(fam(false, true)).color(p.text));
             }
+            Piece::Image(target, spec) => image(ui, &target, &spec, size, clicked),
             Piece::Link(target, label) => {
                 let r = ui.add(egui::Label::new(RichText::new(label).size(size).color(accent()).underline()).sense(egui::Sense::click()));
                 if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -508,6 +550,8 @@ mod tests {
         assert!(ps.iter().any(|p| matches!(p, Piece::Link(t, l) if t == "N" && l == "lab")));
         assert!(ps.iter().any(|p| matches!(p, Piece::Text(s, st) if s == "x" && st.color.is_some())));
         assert!(ps.iter().any(|p| matches!(p, Piece::Icon(n) if n == "star")));
+        assert!(matches!(&pieces("![[a b.png|300]]", true)[..], [Piece::Image(t, s)] if t == "a b.png" && s == "300"));
+        assert!(matches!(&pieces("[[a.png]] ![[Note]]", true)[..], [Piece::Link(..), Piece::Text(..), Piece::Link(..)]));
         assert!(ps.iter().any(|p| matches!(p, Piece::Url(l, u) if l == "t" && u == "http://u")));
         assert!(ps.iter().any(|p| matches!(p, Piece::Text(s, st) if s.contains("2*3") && !st.italic)));
         assert_eq!(small_digits("12", true) + &small_digits("0", false), "¹²₀");

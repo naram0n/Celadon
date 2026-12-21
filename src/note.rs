@@ -57,7 +57,7 @@ impl App {
         if let Some(l) = &mut self.live {
             l.range = r.start..r.start + new.len();
         }
-        self.dirty_since = Some(Instant::now());
+        self.touch(i);
     }
 
     #[cfg(test)]
@@ -76,6 +76,7 @@ impl App {
     fn begin(&mut self, ctx: &egui::Context, i: usize, range: Range<usize>, at: At) {
         // Each piece only knows its own changes, so Ctrl+Z needs the note as it was when the piece was entered.
         let text = &self.vault.notes[i].text;
+        self.block = None;
         if self.undo.last() != Some(text) {
             self.undo.push(text.clone());
             if self.undo.len() > 100 {
@@ -224,6 +225,8 @@ impl App {
         let mut link: Option<String> = None;
         let mut tick: Option<usize> = None;
         let mut begin: Option<(Range<usize>, At)> = None;
+        let mut graph: Option<(Range<usize>, String)> = None;
+        let mut graphs_seen = 0;
         let mut command = None;
         let (mut line, mut seen) = (0, 0);
         for (r, is_live) in parts {
@@ -240,6 +243,8 @@ impl App {
                 "palette" => self.on("color-palette"),
                 _ => self.on("obsidian-graphs"),
             };
+            let is_graph = opts.plugins && blocks::handles(&lang);
+            graphs_seen += is_graph as usize;
             let front = r.start == 0 && src.starts_with("---") && src.contains('\n');
             if front && self.set.properties == "hidden" {
                 continue;
@@ -262,7 +267,13 @@ impl App {
             let rect = ui
                 .scope_builder(egui::UiBuilder::new().scope_id(id), |ui| {
                     ui.set_width(w);
-                    if front {
+                    if is_graph {
+                        // Counted instead of named by its place, which moves when text above it changes.
+                        let look = blocks::Look { id: egui::Id::unique(("graph", &self.vault.notes[i].name, graphs_seen)), wide: !self.set.is(F::Readable), edit: true, md: opts };
+                        if let Some(new) = blocks::show(ui, &lang, &blocks::split(src).1, &look, &mut link) {
+                            graph = Some((r.clone(), blocks::replace(src, &new)));
+                        }
+                    } else if front {
                         properties(ui, src, opts.size, self.set.properties == "source");
                     } else if src.trim().is_empty() {
                         // As tall as a line of text, so it can be clicked and nothing jumps when it is.
@@ -310,8 +321,16 @@ impl App {
             if let Some(l) = lines.get_mut(ln) {
                 *l = if l.contains("- [ ] ") { l.replacen("- [ ] ", "- [x] ", 1) } else { l.replacen("- [x] ", "- [ ] ", 1).replacen("- [X] ", "- [ ] ", 1) };
                 note.text = lines.join("\n");
-                self.dirty_since = Some(Instant::now());
+                self.touch(i);
             }
+        } else if let Some((r, new)) = graph.filter(|_| self.vault.notes[i].text == text) {
+            // One step back for Ctrl+Z per round of edits to a block.
+            if self.block.replace(r.start) != Some(r.start) {
+                self.undo.push(text.clone());
+            }
+            self.live = None;
+            self.vault.notes[i].text.replace_range(r, &new);
+            self.touch(i);
         } else if let Some(target) = link {
             let ctrl = ui.input(|i| i.modifiers.command);
             self.open_link(&target, ctrl);
@@ -395,14 +414,14 @@ impl App {
             let start = self.block_at(i, cut).start.min(cut);
             let at = text[start..cut].chars().count();
             self.vault.notes[i].text.replace_range(cut..r.start, "");
-            self.dirty_since = Some(Instant::now());
+            self.touch(i);
             return Some((start..r.end - nl, At::Char(at)));
         }
         if a == len && b == len && r.end < text.len() && pressed(Modifiers::NONE, Key::Delete) {
             let nl = if text[r.end..].starts_with("\r\n") { 2 } else { 1 };
             let end = self.block_at(i, r.end + nl).end.max(r.end + nl);
             self.vault.notes[i].text.replace_range(r.end..r.end + nl, "");
-            self.dirty_since = Some(Instant::now());
+            self.touch(i);
             return Some((r.start..end - nl, At::Char(len)));
         }
         // Undo past the start of this piece: back to the note as it was before.
@@ -417,7 +436,7 @@ impl App {
                         // Where the two first differ is where the undone typing was.
                         let at = old.char_indices().zip(text.chars()).find(|((_, x), y)| x != y).map(|((k, _), _)| k).unwrap_or(old.len().min(text.len()));
                         self.vault.notes[i].text = old;
-                        self.dirty_since = Some(Instant::now());
+                        self.touch(i);
                         let r = self.block_at(i, at);
                         let ch = self.vault.notes[i].text[r.start..at.max(r.start)].chars().count();
                         return Some((r, At::Char(ch)));

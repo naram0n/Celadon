@@ -11,6 +11,8 @@ pub struct Note {
     pub text: String,
     /// The file's date when we last read or wrote it.
     pub modified: SystemTime,
+    /// Changed here and not written to the file yet.
+    pub unsaved: bool,
 }
 
 impl Note {
@@ -71,7 +73,7 @@ impl Vault {
         fs::write(&path, text)?;
         self.add_folders(&name);
         let modified = disk_time(&path);
-        self.notes.push(Note { name: name.clone(), path, text: text.to_string(), modified });
+        self.notes.push(Note { name: name.clone(), path, text: text.to_string(), modified, unsaved: false });
         Ok(self.resorted(&name))
     }
 
@@ -119,19 +121,35 @@ impl Vault {
         }
         fs::write(&path, &self.notes[i].text)?;
         self.notes[i].modified = disk_time(&path);
+        self.notes[i].unsaved = false;
         Ok(())
     }
 
-    /// Pick up changes another program made to the file since we read it.
+    /// Pick up changes another program made to the file since we read it, unless there is text here that isn't saved yet.
     pub fn refresh(&mut self, i: usize) {
         let n = &mut self.notes[i];
         let t = disk_time(&n.path);
-        if t > n.modified {
+        if t > n.modified && !n.unsaved {
             if let Ok(text) = fs::read_to_string(&n.path) {
                 (n.text, n.modified) = (text, t);
                 self.rev += 1;
             }
         }
+    }
+
+    /// Last resort when the app closes and a note still can't be saved: a copy beside the vault's notes, or else in `other`.
+    pub fn rescue(&self, i: usize, other: Option<PathBuf>) -> std::io::Result<PathBuf> {
+        let mut last = std::io::Error::other("no folder to write to");
+        for dir in [Some(self.root.clone()), other].into_iter().flatten() {
+            let _ = fs::create_dir_all(&dir);
+            let base = format!("{} (unsaved)", self.notes[i].title());
+            let free = (0..).map(|n| dir.join(if n == 0 { format!("{base}.md") } else { format!("{base} {n}.md") })).find(|p| !p.exists()).unwrap();
+            match fs::write(&free, &self.notes[i].text) {
+                Ok(()) => return Ok(free),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 
     pub fn rename(&mut self, i: usize, new_name: &str) -> std::io::Result<usize> {
@@ -235,7 +253,7 @@ fn collect(root: &Path, dir: &Path, v: &mut Vault) {
         } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")) {
             // Files that aren't UTF-8 text are left out: showing them empty would risk saving them empty.
             let Ok(text) = fs::read_to_string(&p) else { continue };
-            v.notes.push(Note { name: rel[..rel.len() - 3].to_string(), modified: disk_time(&p), path: p, text });
+            v.notes.push(Note { name: rel[..rel.len() - 3].to_string(), modified: disk_time(&p), path: p, text, unsaved: false });
         } else {
             v.files.push((rel, disk_time(&p)));
         }

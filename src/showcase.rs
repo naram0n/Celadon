@@ -91,10 +91,8 @@ Budget [*] Savings #59a14f
 :Pay #ff9da7
 size w 900
 size h 380
-notes width 260
-notes position right
 flow opacity 0.4
-// note: **Notes** sit beside the diagram.
+// note: Every graph has **Notes** like these, and an *Edit* button.
 // note:
 // note: `[*]` takes whatever is left of the budget.
 ```

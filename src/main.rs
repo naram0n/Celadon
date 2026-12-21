@@ -1,17 +1,21 @@
 //! Vault Notes: a local Markdown notes app laid out like the person's vault: a drill-down explorer with search,
 //! their ribbon, an editing toolbar, "/" commands, a command palette, graph code blocks and their plugins' features.
 
+mod blocks;
 mod chrome;
 mod editor;
 mod graphs;
 mod icons;
 mod markdown;
 mod note;
+mod pictures;
 mod plugins;
 mod sankey;
 mod settings;
 mod showcase;
 mod vault;
+mod warframe;
+mod yaml;
 
 use eframe::egui::{self, text::CCursor, text_selection::CCursorRange, Color32, FontFamily, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use std::collections::HashMap;
@@ -24,6 +28,7 @@ use vault::Vault;
 
 pub const DEFAULT_ACCENT: [u8; 3] = [138, 92, 245];
 const SCREENSHOT_FRAMES: u64 = 120;
+const COULD_NOT_SAVE: &str = "Couldn't save";
 
 /// Theme colors of the original's default theme (the person's vault uses no custom theme).
 #[derive(Clone, Copy)]
@@ -129,6 +134,9 @@ fn style(ctx: &egui::Context) {
     v.widgets.active.weak_bg_fill = p.hover;
     ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
+        // Quick fades and jumps, so the app answers at once (egui: 0.2 and up to 0.3 seconds).
+        s.animation_time = 0.05;
+        s.scroll_animation = egui::style::ScrollAnimation::duration(0.05);
         s.spacing.item_spacing = Vec2::new(6.0, 4.0);
         s.spacing.button_padding = Vec2::new(6.0, 3.0);
         s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
@@ -202,6 +210,8 @@ struct App {
     live: Option<note::Live>,
     serial: u64,
     undo: Vec<String>,
+    /// The graph block that was changed last, so one round of edits is one step back.
+    block: Option<usize>,
     /// Heights of the reading view's pieces when last drawn, by a hash of what they show.
     heights: HashMap<u64, f32>,
     /// For the next frame: start typing in the note; show it from its top.
@@ -216,8 +226,6 @@ struct App {
     shot: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
     shot_requested: bool,
     styled: Option<(bool, [u8; 3])>,
-    /// Width of the left sidebar last frame, so the note tabs line up with the note.
-    side_w: f32,
     /// From the open vault's own plugin settings.
     icon_map: HashMap<String, (String, Option<Color32>)>,
     vault_widths: HashMap<String, f32>,
@@ -234,7 +242,8 @@ fn last_vault_file() -> Option<PathBuf> {
 
 /// Throwaway folder for the sample vault a screenshot uses.
 fn shot_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("vault-notes-shot-{}", std::process::id()))
+    // (Per thread too, for tests that run side by side.)
+    std::env::temp_dir().join(format!("vault-notes-shot-{}-{:?}", std::process::id(), std::thread::current().id()))
 }
 
 fn default_vault() -> PathBuf {
@@ -288,6 +297,7 @@ impl App {
             live: None,
             serial: 0,
             undo: Vec::new(),
+            block: None,
             heights: HashMap::new(),
             focus_note: false,
             to_top: false,
@@ -299,7 +309,6 @@ impl App {
             shot: Arc::new(Mutex::new(None)),
             shot_requested: false,
             styled: None,
-            side_w: 300.0,
             icon_map: HashMap::new(),
             vault_widths: HashMap::new(),
             hits: Vec::new(),
@@ -322,6 +331,9 @@ impl App {
 
     fn open_vault(&mut self, root: PathBuf) {
         self.flush();
+        if self.dirty_since.is_some() {
+            return; // the message says which note isn't saved; it would be lost with this vault
+        }
         match Vault::open(root.clone()) {
             Ok(mut v) => {
                 let own = !root.join(".obsidian").exists();
@@ -334,6 +346,8 @@ impl App {
                     let _ = v.create(showcase::SHOWCASE, showcase::SHOWCASE_TEXT);
                 }
                 self.icon_map = plugins::sidebar_icons(&root);
+                warframe::open_vault(&root);
+                pictures::open_vault(&root, v.files.iter().map(|f| f.0.clone()));
                 self.vault_widths = plugins::note_widths(&root);
                 self.hits_for = None;
                 self.vault = v;
@@ -375,6 +389,7 @@ impl App {
         self.slash = None;
         self.live = None;
         self.undo.clear();
+        self.block = None;
         self.sync_current();
         if let Some(i) = self.current {
             self.vault.refresh(i);
@@ -446,19 +461,48 @@ impl App {
         self.activate(at);
     }
 
+    /// Note `i` was changed: save it soon.
+    fn touch(&mut self, i: usize) {
+        self.vault.notes[i].unsaved = true;
+        self.dirty_since = Some(Instant::now());
+    }
+
+    /// Save every changed note. One that can't be written (locked by a sync tool, say) keeps its text and is tried again.
     fn flush(&mut self) {
-        if self.dirty_since.take().is_some() {
-            if let Some(i) = self.current {
+        if self.dirty_since.take().is_none() {
+            return;
+        }
+        let mut failed = None;
+        for i in 0..self.vault.notes.len() {
+            if self.vault.notes[i].unsaved {
                 if let Err(e) = self.vault.save(i) {
-                    self.status = format!("Couldn't save: {e}");
+                    failed = Some(format!("{COULD_NOT_SAVE} {}, trying again: {e}", self.vault.notes[i].title()));
                 }
             }
+        }
+        if let Some(e) = failed {
+            self.status = e;
+            self.dirty_since = Some(Instant::now());
+        } else if self.status.starts_with(COULD_NOT_SAVE) {
+            self.status = "Saved".into();
         }
     }
 
     fn open_link(&mut self, target: &str, new_tab: bool) {
         let i = match self.vault.find(target) {
             Some(i) => Some(i),
+            // A picture, PDF and so on: never make a note with its name.
+            None if pictures::is_file(target) => {
+                match pictures::find(target) {
+                    Some(f) => {
+                        if let Err(e) = chrome::open_outside(&f) {
+                            self.status = format!("Couldn't open that file: {e}");
+                        }
+                    }
+                    None => self.status = format!("{target} isn't in this vault"),
+                }
+                return;
+            }
             None => match self.vault.create(target, "") {
                 Ok(i) => {
                     self.status = format!("Created {target}");
@@ -565,6 +609,7 @@ impl App {
                     self.vault.notes[k].text = text;
                     if let Err(e) = self.vault.save(k) {
                         self.status = format!("Renamed, but couldn't update the links in {name}: {e}");
+                        self.touch(k);
                     }
                 }
             }
@@ -663,6 +708,7 @@ impl App {
                 self.save_settings();
             }
             "app:reveal" => self.reveal(),
+            "app:sidebar" => self.left_open = !self.left_open,
             "app:home" => self.new_tab(),
             "app:settings" => self.settings = Some(Page::General),
             "app:delete" if self.set.is(F::Confirm) => self.confirm_delete = self.current.is_some(),
@@ -949,7 +995,19 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
-        self.flush();
+        // A lock usually lasts moments; after two seconds the text goes to a file of its own.
+        for _ in 0..10 {
+            self.flush();
+            if self.dirty_since.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        for i in (0..self.vault.notes.len()).filter(|&i| self.vault.notes[i].unsaved) {
+            if let Err(e) = self.vault.rescue(i, app_dir().map(|d| d.join("unsaved"))) {
+                eprintln!("{COULD_NOT_SAVE} {}: {e}", self.vault.notes[i].name);
+            }
+        }
     }
 }
 
@@ -995,15 +1053,15 @@ impl App {
         }
 
         let (panel, bg) = (egui::Frame::new().fill(p.panel), egui::Frame::new().fill(p.bg));
-        egui::Panel::top("top").exact_size(40.0).frame(panel).show(ui, |ui| self.top_row(ui));
         if self.set.is(F::Ribbon) {
             egui::Panel::left("ribbon").exact_size(44.0).resizable(false).frame(panel).show(ui, |ui| self.ribbon(ui));
         }
         if self.left_open {
             // The original's sidebar takes about a fifth of the window.
             let width = (ctx.content_rect().width() * 0.19).clamp(280.0, 490.0);
-            self.side_w = egui::Panel::left("sidebar").default_size(width).min_size(220.0).frame(bg).show(ui, |ui| self.sidebar(ui)).response.rect.width();
+            egui::Panel::left("sidebar").default_size(width).min_size(220.0).frame(bg).show(ui, |ui| self.sidebar(ui));
         }
+        egui::Panel::top("top").exact_size(40.0).frame(panel).show(ui, |ui| self.top_row(ui));
         if self.set.is(F::TabTitle) {
             egui::Panel::top("header").exact_size(38.0).show_separator_line(false).frame(bg).show(ui, |ui| self.view_header(ui));
         }
@@ -1310,6 +1368,93 @@ mod tests {
             app.editing = editing;
             frame(&mut app, vec![]);
         }
+    }
+
+    /// Every graph draws with its editor and its notes open, and a click in one changes only its own text.
+    #[test]
+    fn editing_graphs() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 860.0)));
+            ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| app.draw(ui)).textures_delta.clear();
+        };
+        let open = |note: &str, editing: bool, notes: bool| {
+            for k in 1..=8usize {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("graph", note, k)), {
+                    let mut st = blocks::State::default();
+                    (st.editing, st.notes) = (editing, notes);
+                    st
+                }));
+            }
+        };
+        for (editing, notes) in [(true, false), (true, true), (false, true)] {
+            let mut app = App::new(Some(PathBuf::from("unused.png")));
+            open(showcase::SHOWCASE, editing, notes);
+            frame(&mut app, vec![]);
+            frame(&mut app, vec![]);
+            assert_eq!(app.vault.notes[app.current.unwrap()].text, showcase::SHOWCASE_TEXT, "only looking changed the note");
+        }
+        let mut app = App::new(Some(PathBuf::from("unused.png")));
+        let block = |v: &str| format!("before\n```graph-scale\ntitle: T\nsubtitle:\nsteps: 3\nlines:\n  - left: A\n    right: B\n    value:{v}\n```\nafter\n");
+        let i = app.vault.create("Scale", &block(" 1")).unwrap();
+        app.select(Some(i), false);
+        open("Scale", true, false);
+        frame(&mut app, vec![]);
+        // The second of three circles is in the middle of the note.
+        let x = ctx.read_response(title_id()).unwrap().rect.center().x;
+        let press = |app: &mut App, pos| {
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+            }
+        };
+        let hit = (20..75).map(|k| Pos2::new(x, k as f32 * 10.0)).find(|&pos| {
+            press(&mut app, pos);
+            app.vault.notes[i].text != block(" 1")
+        });
+        assert_eq!(app.vault.notes[i].text, block(" 2"));
+        assert!(app.dirty_since.is_some());
+        // The same circle again clears the value.
+        press(&mut app, hit.unwrap());
+        assert_eq!(app.vault.notes[i].text, block(""));
+    }
+
+    /// A note whose file can't be written keeps its text through a tab change and is saved once it can be.
+    #[test]
+    fn failed_saves_are_retried() {
+        let mut app = App::new(Some(PathBuf::from("unused.png")));
+        let a = app.vault.create("Locked", "old").unwrap();
+        app.select(Some(a), false);
+        let path = app.vault.notes[a].path.clone();
+        let lock = |on: bool| {
+            let mut p = std::fs::metadata(&path).unwrap().permissions();
+            p.set_readonly(on);
+            std::fs::set_permissions(&path, p).unwrap();
+        };
+        lock(true);
+        app.vault.notes[a].text = "new".into();
+        app.touch(a);
+        app.flush();
+        assert!(app.status.starts_with(COULD_NOT_SAVE) && app.dirty_since.is_some());
+        // Neither another note, nor coming back, nor another vault loses the text or touches the other note.
+        let ideas = app.vault.find("Ideas").unwrap();
+        let before = app.vault.notes[ideas].modified;
+        app.select(Some(ideas), false);
+        app.vault.notes[a].modified = SystemTime::UNIX_EPOCH;
+        app.select(Some(a), false);
+        app.open_vault(std::env::temp_dir().join("vault-notes-not-opened"));
+        assert_eq!((app.vault.notes[a].text.as_str(), app.vault.notes[a].unsaved), ("new", true));
+        assert_eq!(app.vault.notes[ideas].modified, before);
+        let copy = app.vault.rescue(a, None).unwrap();
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "new");
+        lock(false);
+        app.flush();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert!(app.dirty_since.is_none() && app.status == "Saved");
+        // A link to a file never makes a note.
+        let n = app.vault.notes.len();
+        app.open_link("photo.png", false);
+        assert_eq!(app.vault.notes.len(), n);
     }
 
     fn title_id() -> egui::Id {

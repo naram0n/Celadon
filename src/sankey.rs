@@ -1,6 +1,7 @@
 //! Sankey Flow blocks (`sankey`, `sankeymatic`): SankeyMATIC's text format and the plugin's layout rules (see MECHANICS.md).
 
 use crate::graphs::{color, empty, text};
+use crate::yaml::{map, Y};
 use crate::Pal;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Shape, Vec2};
 
@@ -20,9 +21,6 @@ struct Node {
 }
 
 struct Data {
-    title: Option<String>,
-    subtitle: Option<String>,
-    notes: Vec<String>,
     nodes: Vec<Node>,
     flows: Vec<Flow>,
     w: f32,
@@ -30,8 +28,6 @@ struct Data {
     opacity: f32,
     curvature: f32,
     spacing: f32,
-    notes_w: f32,
-    notes_left: bool,
     label_size: f32,
 }
 
@@ -54,16 +50,9 @@ fn split_color(s: &str) -> (&str, Option<Color32>) {
 }
 
 fn parse(src: &str) -> Data {
-    let mut d = Data { title: None, subtitle: None, notes: Vec::new(), nodes: Vec::new(), flows: Vec::new(), w: 500.0, h: 500.0, opacity: 0.45, curvature: 0.1, spacing: 100.0, notes_w: 0.0, notes_left: false, label_size: 10.0 };
+    let mut d = Data { nodes: Vec::new(), flows: Vec::new(), w: 500.0, h: 500.0, opacity: 0.45, curvature: 0.1, spacing: 100.0, label_size: 10.0 };
     for l in src.lines().map(str::trim) {
-        if let Some(c) = l.strip_prefix("//").map(str::trim) {
-            if let Some(t) = c.strip_prefix("title:") {
-                d.title = Some(t.trim().to_string());
-            } else if let Some(t) = c.strip_prefix("subtitle:") {
-                d.subtitle = Some(t.trim().to_string());
-            } else if let Some(t) = c.strip_prefix("note:") {
-                d.notes.push(t.trim().to_string());
-            }
+        if l.starts_with("//") || l.starts_with('\'') {
             continue;
         }
         if let Some(rest) = l.strip_prefix(':') {
@@ -75,10 +64,9 @@ fn parse(src: &str) -> Data {
             n.lends_out |= rest.contains(">>");
             continue;
         }
-        if let Some((from, (amount, to))) = l.split_once(" [").and_then(|(a, r)| Some((a, r.split_once("] ")?))) {
-            let (to, color) = split_color(to);
+        if let Some([from, amount, to, c]) = flow_parts(l) {
             let (from, to) = (d.node(from), d.node(to));
-            d.flows.push(Flow { from, to, amount: amount.trim().replace(',', "").parse().ok().filter(|a: &f32| a.is_finite() && *a >= 0.0), color });
+            d.flows.push(Flow { from, to, amount: amount.replace([',', ' '], "").parse().ok().filter(|a: &f32| a.is_finite() && *a >= 0.0), color: color(c) });
             continue;
         }
         let words: Vec<&str> = l.split_whitespace().collect();
@@ -89,9 +77,7 @@ fn parse(src: &str) -> Data {
             (["flow", "opacity", _], Some(v)) => d.opacity = v.clamp(0.0, 1.0),
             (["flow", "curvature", _], Some(v)) => d.curvature = v.clamp(0.1, 0.9),
             (["node", "spacing", _], Some(v)) => d.spacing = v.clamp(0.0, 100.0),
-            (["notes", "width", _], Some(v)) => d.notes_w = v.max(0.0),
             (["labelname", "size", _], Some(v)) => d.label_size = v.max(6.0),
-            (["notes", "position", side], _) => d.notes_left = *side == "left",
             _ => {}
         }
     }
@@ -168,12 +154,6 @@ fn amount_text(v: f32) -> String {
 
 pub fn draw(ui: &mut egui::Ui, p: &Pal, src: &str) {
     let d = parse(src);
-    if let Some(t) = &d.title {
-        ui.label(egui::RichText::new(t).font(crate::bold(20.0)).color(p.text));
-    }
-    if let Some(t) = &d.subtitle {
-        ui.label(egui::RichText::new(t).font(crate::bold(12.0)).color(p.faint));
-    }
     if d.flows.is_empty() {
         return empty(ui, p, "No flows. Write lines like: Wages [1500] Budget");
     }
@@ -184,13 +164,13 @@ pub fn draw(ui: &mut egui::Ui, p: &Pal, src: &str) {
     let has_in = |i: usize| d.flows.iter().any(|f| f.to == i);
     let has_out = |i: usize| d.flows.iter().any(|f| f.from == i);
     let (col, top, ky, ncols) = layout(&d, &val);
-    let notes_units = if d.notes.is_empty() { 0.0 } else { d.notes_w };
-    let k = ui.available_width() / (d.w + notes_units);
-    let fs = (d.label_size * k).max(9.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), d.h * k + fs * 1.5), egui::Sense::hover());
+    // Real pixels like the plugin: at most the width of the note, in its middle.
+    let k = 1.0;
+    let w = d.w.min(ui.available_width());
+    let fs = d.label_size;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), d.h + fs * 1.5), egui::Sense::hover());
     let pa = ui.painter_at(rect.expand(2.0));
-    let notes_w = notes_units * k;
-    let area = Rect::from_min_size(rect.min + Vec2::new(if d.notes_left { notes_w } else { 0.0 }, fs * 0.75), Vec2::new(rect.width() - notes_w, d.h * k));
+    let area = Rect::from_min_size(Pos2::new(rect.center().x - w / 2.0, rect.top() + fs * 0.75), Vec2::new(w, d.h));
     // Labels: before nodes with nothing flowing in, after nodes with nothing flowing out, on top of the others.
     let label = |i: usize| format!("{}: {}", d.nodes[i].name, amount_text(val[i]));
     let size = |i: usize| pa.layout_no_wrap(label(i), FontId::proportional(fs), p.text).size();
@@ -238,15 +218,197 @@ pub fn draw(ui: &mut egui::Ui, p: &Pal, src: &str) {
         };
         text(&pa, Pos2::new(x, r.center().y), &label(i), fs, p.text, ax, 0.5, area.width());
     }
-    if notes_w > 24.0 {
-        let x = if d.notes_left { rect.left() } else { area.right() + 12.0 };
-        let nr = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(notes_w - 12.0, rect.height()));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(nr));
-        egui::ScrollArea::vertical().id_salt(("sankey-notes", src.len(), &d.title)).max_height(nr.height()).show(&mut child, |ui| {
-            ui.set_width(nr.width());
-            crate::markdown::markdown_lines(ui, &d.notes.join("\n"), fs.max(11.0));
+}
+
+// ---------------------------------------------------------------- editing: the block line by line
+
+/// Marks where the note lines go in the list of lines.
+const NOTES: &str = "\u{1}";
+
+/// "From [amount] To #color": the four parts, color "" when there is none.
+fn flow_parts(l: &str) -> Option<[&str; 4]> {
+    let l = l.trim();
+    if l.starts_with([':', '\'']) || l.starts_with("//") {
+        return None;
+    }
+    let (from, rest) = l.split_once('[')?;
+    let (amount, to) = rest.split_once(']')?;
+    let amount = amount.trim();
+    if !(matches!(amount, "" | "*" | "?") || amount.chars().all(|c| c.is_ascii_digit() || " .,+-".contains(c))) {
+        return None;
+    }
+    let (to, c) = match to.rfind(" #") {
+        Some(i) if color(&to[i + 1..]).is_some() => (&to[..i], to[i + 1..].trim()),
+        _ => (to, ""),
+    };
+    let parts = [from.trim(), amount, to.trim(), c];
+    (!parts[0].is_empty() && !parts[2].is_empty()).then_some(parts)
+}
+
+/// The block as values to edit: title, subtitle, notes, and `lines` (flows as maps, all others as text).
+pub fn read(src: &str) -> Y {
+    let mut y = map(&[("title", ""), ("subtitle", ""), ("notes", "")]);
+    let mut lines = Vec::new();
+    let mut notes: Option<Vec<&str>> = None;
+    for l in src.lines() {
+        let comment = l.trim().strip_prefix("//").map(str::trim_start).and_then(|c| c.split_once(':'));
+        if let Some((key, v)) = comment {
+            let key = key.to_lowercase();
+            if (key == "title" || key == "subtitle") && y.str(&key).is_none() {
+                *y.field(&key) = v.trim().to_string();
+                continue;
+            }
+            if key == "note" {
+                notes.get_or_insert_with(|| {
+                    lines.push(Y::S(NOTES.into()));
+                    Vec::new()
+                });
+                notes.as_mut().unwrap().push(v.strip_prefix(' ').unwrap_or(v));
+                continue;
+            }
+        }
+        lines.push(match flow_parts(l) {
+            Some([from, amount, to, c]) => map(&[("raw", l), ("from", from), ("amount", amount), ("to", to), ("color", c)]),
+            None => Y::S(l.to_string()),
         });
     }
+    *y.field("notes") = notes.unwrap_or_default().join("\n");
+    y.set("lines", Y::L(lines));
+    y
+}
+
+pub fn write(y: &Y) -> String {
+    let mut out: Vec<String> = ["title", "subtitle"].iter().filter_map(|k| y.str(k).map(|v| format!("// {k}: {v}"))).collect();
+    let notes: Vec<String> = match y.get("notes") {
+        Some(Y::S(n)) if !n.trim().is_empty() => n.trim_end().lines().map(|l| format!("// note: {}", l.trim_end()).trim_end().to_string()).collect(),
+        _ => Vec::new(),
+    };
+    let lines = y.list("lines");
+    for l in &lines {
+        match l {
+            Y::S(s) if s == NOTES => out.extend(notes.iter().cloned()),
+            Y::S(s) => out.push(s.clone()),
+            // As typed last time it made sense: a name that is still empty would lose the line.
+            _ => out.extend(l.get("raw").and_then(Y::text).map(String::from)),
+        }
+    }
+    if !lines.contains(&Y::S(NOTES.into())) {
+        out.extend(notes);
+    }
+    out.join("\n")
+}
+
+/// The line that starts with `key` ("size h 380", ":Rent #f28e2b"), as its place in `lines` and the rest of it.
+fn find_line(lines: &[Y], key: &str) -> Option<(usize, String)> {
+    lines.iter().enumerate().rev().find_map(|(i, l)| {
+        let Y::S(s) = l else { return None };
+        let rest = s.trim().strip_prefix(key)?;
+        (rest.is_empty() || rest.starts_with(' ')).then(|| (i, rest.trim().to_string()))
+    })
+}
+
+fn put_line(lines: &mut Vec<Y>, at: Option<usize>, new: String) {
+    match at {
+        Some(i) if new.is_empty() => {
+            lines.remove(i);
+        }
+        Some(i) => lines[i] = Y::S(new),
+        None if new.is_empty() => {}
+        None => {
+            let end = lines.iter().rposition(|l| !matches!(l, Y::S(s) if s.trim().is_empty())).map_or(0, |i| i + 1);
+            lines.insert(end, Y::S(new));
+        }
+    }
+}
+
+/// The chart options this app draws: line, name, range, value without a line.
+const OPTIONS: [(&str, &str, std::ops::RangeInclusive<f32>, f32); 6] = [
+    ("size h", "Height (px)", 40.0..=10000.0, 500.0),
+    ("size w", "Maximum width (px)", 40.0..=10000.0, 500.0),
+    ("flow curvature", "Curviness", 0.1..=0.9, 0.1),
+    ("flow opacity", "Flow opacity", 0.0..=1.0, 0.45),
+    ("node spacing", "Node spacing", 0.0..=100.0, 100.0),
+    ("labelname size", "Text size (px)", 6.0..=100.0, 10.0),
+];
+
+pub fn editor(ui: &mut egui::Ui, y: &mut Y) -> bool {
+    use crate::blocks::{add_button, color_field, heading, small_button, text_field};
+    let mut changed = false;
+    let nodes = parse(&write(y)).nodes;
+    let lines = y.items("lines");
+    heading(ui, "Flows");
+    let mut delete = None;
+    for (i, l) in lines.iter_mut().enumerate().filter(|(_, l)| matches!(l, Y::M(_))) {
+        ui.push_id(i, |ui| {
+            ui.horizontal(|ui| {
+                let w = ((ui.available_width() - 210.0) / 2.0).max(60.0);
+                let mut now = text_field(ui, l.field("from"), "From", w);
+                now |= text_field(ui, l.field("amount"), "100", 80.0);
+                now |= text_field(ui, l.field("to"), "To", w);
+                now |= color_field(ui, l.field("color"), Color32::from_gray(0x99));
+                if small_button(ui, "trash", "Delete flow") {
+                    delete = Some(i);
+                }
+                if now {
+                    let [from, amount, to, c] = ["from", "amount", "to", "color"].map(|k| l.str(k).unwrap_or("").to_string());
+                    let raw = format!("{from} [{amount}] {to} {c}").trim_end().to_string();
+                    let good = flow_parts(&raw).is_some_and(|p| p == [&from, &amount, &to, &c]);
+                    if good {
+                        *l.field("raw") = raw;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    }
+    if let Some(i) = delete {
+        lines.remove(i);
+        changed = true;
+    }
+    if add_button(ui, "Add flow", true) {
+        let last = lines.iter().rposition(|l| matches!(l, Y::M(_)));
+        let from = last.and_then(|i| lines[i].str("from").map(String::from)).unwrap_or_else(|| "Source".into());
+        let to = (1..).map(|k| if k == 1 { "New node".to_string() } else { format!("New node {k}") }).find(|n| nodes.iter().all(|x| x.name != *n)).unwrap();
+        lines.insert(last.map_or(0, |i| i + 1), map(&[("raw", &format!("{from} [100] {to}")), ("from", &from), ("amount", "100"), ("to", &to), ("color", "")]));
+        changed = true;
+    }
+    heading(ui, "Nodes");
+    ui.horizontal_wrapped(|ui| {
+        for n in &nodes {
+            let key = format!(":{}", n.name);
+            // What follows the name: a color, then the "<<" and ">>" marks.
+            let line = find_line(lines, &key);
+            let rest = line.as_ref().map(|l| l.1.clone()).unwrap_or_default();
+            let (mut c, marks): (String, Vec<&str>) = (rest.split(' ').find(|w| w.starts_with('#')).unwrap_or("").into(), rest.split(' ').filter(|w| w.starts_with(['<', '>'])).collect());
+            ui.push_id(&n.name, |ui| {
+                if color_field(ui, &mut c, Color32::from_gray(0x88)) {
+                    let new = [&[c.as_str()][..], &marks].concat().join(" ");
+                    put_line(lines, line.map(|l| l.0), if new.trim().is_empty() { String::new() } else { format!("{key} {}", new.trim()) });
+                    changed = true;
+                }
+                ui.label(&n.name);
+                ui.add_space(10.0);
+            });
+        }
+    });
+    heading(ui, "Chart");
+    for (key, name, range, def) in OPTIONS {
+        ui.horizontal(|ui| {
+            let line = find_line(lines, key);
+            let mut v = line.as_ref().and_then(|l| l.1.parse::<f32>().ok()).unwrap_or(def);
+            let step = if *range.end() <= 1.0 { 0.01 } else { 1.0 };
+            if ui.add(egui::DragValue::new(&mut v).range(range).speed(step).max_decimals(if step < 1.0 { 2 } else { 0 })).changed() {
+                put_line(lines, line.as_ref().map(|l| l.0), format!("{key} {}", (v * 100.0).round() / 100.0));
+                changed = true;
+            }
+            ui.label(name);
+            if line.is_some() && small_button(ui, "rotate-ccw", "Use the default") {
+                put_line(lines, line.map(|l| l.0), String::new());
+                changed = true;
+            }
+        });
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -256,12 +418,24 @@ mod tests {
     #[test]
     fn star_takes_the_rest_and_nodes_fit() {
         let d = parse("// title: T\nPay [2000] Budget\nBudget [800] Rent #f28e2b\nBudget [*] Savings\n:Pay #ff9da7 >>\nsize h 400\n");
-        assert_eq!(d.title.as_deref(), Some("T"));
         assert_eq!(amounts(&d), vec![2000.0, 800.0, 1200.0]);
         assert!(d.nodes[0].color.is_some() && d.nodes[0].lends_out);
         assert_eq!(amount_text(3333.0), "3,333");
         let (col, top, ky, ncols) = layout(&d, &[2000.0, 2000.0, 800.0, 1200.0]);
         assert_eq!((col, ncols), (vec![0, 1, 2, 2], 3));
         assert!(top[3] > top[2] + 800.0 * ky && top[3] + 1200.0 * ky <= 400.1);
+    }
+
+    #[test]
+    fn editing_keeps_every_other_line() {
+        let src = "// title: T\nPay [2000] Budget\n// a comment\n// note: one\n// note:\n// note: - two\nBudget [*] Savings & More #59a14f\n:Pay #ff9da7 >>\nnotes width 350\nlayout order exact";
+        let mut y = read(src);
+        assert_eq!(y.str("notes"), Some("one\n\n- two"));
+        assert_eq!(write(&y), src);
+        *y.field("notes") = "new".into();
+        put_line(y.items("lines"), None, "size h 300".into());
+        assert_eq!(write(&y), "// title: T\nPay [2000] Budget\n// a comment\n// note: new\nBudget [*] Savings & More #59a14f\n:Pay #ff9da7 >>\nnotes width 350\nlayout order exact\nsize h 300");
+        assert_eq!(find_line(&y.list("lines"), ":Pay").unwrap().1, "#ff9da7 >>");
+        assert_eq!(flow_parts("A [1] Room #5"), Some(["A", "1", "Room #5", ""]));
     }
 }
