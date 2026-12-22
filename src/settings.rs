@@ -296,7 +296,7 @@ impl Settings {
     pub fn save(&self) {
         let Some(dir) = app_dir() else { return };
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("settings.txt"), self.to_text());
+        let _ = crate::vault::write_safe(&dir.join("settings.txt"), &self.to_text());
     }
 
     /// Rows for on/off settings.
@@ -493,7 +493,12 @@ impl App {
             self.save_settings();
         }
         if let Some(v) = vault {
-            self.open_vault(v);
+            self.open_vault(v.clone());
+            // Only a vault that was picked is opened again next time.
+            if let Some(f) = last_vault_file().filter(|_| self.screenshot.is_none() && self.vault.root == v) {
+                let _ = std::fs::create_dir_all(f.parent().unwrap());
+                let _ = std::fs::write(f, v.display().to_string());
+            }
         }
         if !open {
             self.settings_query.clear();

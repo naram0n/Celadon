@@ -262,6 +262,10 @@ impl App {
 
     /// Rename or move a note or folder, and everything that knows it by its name: tabs, history, bookmarks, icons, widths, links.
     pub fn relocate(&mut self, old: &str, new: &str, folder: bool) {
+        if vault::clean_part(chrome::file_name(new)).is_empty() {
+            self.status = "A name needs at least one letter or number".into();
+            return;
+        }
         let new = vault::clean_name(new);
         if new == old {
             return;
@@ -294,19 +298,17 @@ impl App {
             let left = from.display().to_string();
             self.set.order.retain(|o| *o != left);
         }
-        for b in self.set.bookmarks.iter_mut().chain(self.set.order.iter_mut()).chain(self.set.colors.iter_mut().map(|c| &mut c.0)) {
+        for b in self.set.bookmarks.iter_mut().chain(self.set.order.iter_mut()).chain(self.set.colors.iter_mut().map(|c| &mut c.0)).chain(self.set.widths.iter_mut().map(|w| &mut w.0)) {
             if let Ok(rest) = std::path::Path::new(b.as_str()).strip_prefix(&from) {
                 *b = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) }.display().to_string();
             }
         }
         // Widths and icons that came from the vault's plugins are listed there under the old name, so they become our own.
         for (n, w) in &self.vault_widths {
-            if note_name(n).is_some() && !self.set.widths.iter().any(|x| x.0 == *n) {
-                self.set.widths.push((n.clone(), *w));
+            let Some(new) = note_name(n).map(|n| self.vault.file(&key(&n, false)).display().to_string()) else { continue };
+            if !self.set.widths.iter().any(|x| x.0 == new) {
+                self.set.widths.push((new, *w));
             }
-        }
-        for w in self.set.widths.iter_mut() {
-            w.0 = note_name(&w.0).unwrap_or(std::mem::take(&mut w.0));
         }
         let (old_key, new_key) = (key(old, folder), key(&new, folder));
         let icons: Vec<(String, String)> = self.icon_map.keys().filter_map(|k| Some((k.clone(), moved(k, &old_key, &new_key)?))).collect();

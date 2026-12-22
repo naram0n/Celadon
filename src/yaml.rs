@@ -109,24 +109,27 @@ struct Reader {
 
 /// The block's values, and whether all of it was understood: only then can it be written back without losing text.
 pub fn parse(src: &str) -> (Y, bool) {
-    let lines = split_lines(src);
+    let (lines, comment) = split_lines(src);
     let ind = lines.first().map(|l| l.ind).unwrap_or(0);
     let mut r = Reader { lines, i: 0, ok: true };
     let y = r.block(ind);
-    let ok = r.ok && r.i == r.lines.len() && matches!(y, Y::M(_));
+    let ok = r.ok && !comment && r.i == r.lines.len() && matches!(y, Y::M(_));
     (y, ok)
 }
 
-fn split_lines(src: &str) -> Vec<Line> {
+/// The lines with values, and whether there were comments between them.
+fn split_lines(src: &str) -> (Vec<Line>, bool) {
     let indent = |l: &str| l.len() - l.trim_start().len();
     let raw: Vec<&str> = src.lines().collect();
     let mut out = Vec::new();
+    let mut comment = false;
     let mut k = 0;
     while k < raw.len() {
         let l = raw[k];
         k += 1;
         let t = l.trim();
         if t.is_empty() || t.starts_with('#') {
+            comment |= !t.is_empty();
             continue;
         }
         let ind = indent(l);
@@ -144,7 +147,7 @@ fn split_lines(src: &str) -> Vec<Line> {
         }
         out.push(Line { ind, text: t.to_string(), block });
     }
-    out
+    (out, comment)
 }
 
 impl Reader {

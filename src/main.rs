@@ -65,20 +65,12 @@ fn main() -> eframe::Result {
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
 
     let mut viewport = egui::ViewportBuilder::default().with_title("Vault Notes").with_inner_size([1440.0, 860.0]).with_min_inner_size([640.0, 400.0]);
-    #[allow(unused_mut)]
     let mut options = eframe::NativeOptions::default();
     if screenshot.is_some() {
         viewport = viewport.with_active(false);
         #[cfg(target_os = "windows")]
         {
             viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            options.event_loop_builder = Some(Box::new(|b| {
-                use eframe::winit::platform::macos::EventLoopBuilderExtMacOS;
-                b.with_activate_ignoring_other_apps(false);
-            }));
         }
     }
     options.viewport = if screenshot.is_some() { viewport } else { viewport.with_maximized(true) };
@@ -250,6 +242,8 @@ struct App {
     hits_for: Option<(String, u32)>,
     /// Position of a "/" whose menu was closed with Escape.
     slash_off: Option<usize>,
+    /// Whether the window had the keyboard last frame.
+    focused: bool,
 }
 
 fn last_vault_file() -> Option<PathBuf> {
@@ -263,12 +257,6 @@ fn shot_dir() -> PathBuf {
 }
 
 fn default_vault() -> PathBuf {
-    if let Some(p) = last_vault_file().and_then(|f| std::fs::read_to_string(f).ok()) {
-        let p = PathBuf::from(p.trim());
-        if p.is_dir() {
-            return p;
-        }
-    }
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(|| ".".into());
     home.join("Documents").join("Vault Notes")
 }
@@ -276,16 +264,17 @@ fn default_vault() -> PathBuf {
 impl App {
     fn new(screenshot: Option<PathBuf>) -> Self {
         // Screenshots use a throwaway sample vault and default settings, so a check never captures the person's notes.
+        let last = last_vault_file().filter(|_| screenshot.is_none()).and_then(|f| std::fs::read_to_string(f).ok()).map(|p| PathBuf::from(p.trim())).filter(|p| p.is_absolute());
         let root = if screenshot.is_some() {
             let d = shot_dir().join("Sample vault");
             let _ = std::fs::remove_dir_all(&d);
             d
         } else {
-            default_vault()
+            last.clone().filter(|p| p.is_dir()).unwrap_or_else(default_vault)
         };
         let set = if screenshot.is_some() { Settings::default() } else { Settings::load() };
         let mut app = Self {
-            vault: Vault { root: root.clone(), notes: Vec::new(), files: Vec::new(), folders: Vec::new(), rev: 0 },
+            vault: Vault { root: root.clone(), ..Default::default() },
             current: None,
             tabs: vec![Tab::Home],
             active: 0,
@@ -336,8 +325,12 @@ impl App {
             hits: Vec::new(),
             hits_for: None,
             slash_off: None,
+            focused: true,
         };
         app.open_vault(root);
+        if let Some(l) = last.filter(|l| *l != app.vault.root) {
+            app.status = format!("Can't find your vault {}, so this is the default one. Start the app again once it is back.", l.display());
+        }
         app
     }
 
@@ -356,16 +349,14 @@ impl App {
         if self.dirty_since.is_some() {
             return; // the message says which note isn't saved; it would be lost with this vault
         }
+        // Only a new or completely empty folder gets the sample notes.
+        let new = std::fs::read_dir(&root).map_or(true, |mut d| d.next().is_none());
         match Vault::open(root.clone()) {
             Ok(mut v) => {
-                let own = !root.join(".obsidian").exists();
-                if v.notes.is_empty() {
+                if new {
                     for (name, text) in showcase::SAMPLES {
                         let _ = v.create(name, text);
                     }
-                } else if own && v.find(showcase::SHOWCASE).is_none() {
-                    // Notes made by this app (not a vault of the original app) also get the showcase.
-                    let _ = v.create(showcase::SHOWCASE, showcase::SHOWCASE_TEXT);
                 }
                 self.icon_map = plugins::sidebar_icons(&root);
                 for (path, icon, color) in &self.set.icons {
@@ -377,6 +368,12 @@ impl App {
                 warframe::open_vault(&root);
                 pictures::open_vault(&root, v.files.iter().cloned());
                 self.vault_widths = plugins::note_widths(&root);
+                // Older versions kept widths by name only: they go to the first vault opened that has the note.
+                for w in self.set.widths.iter_mut() {
+                    if let Some(n) = v.notes.iter().find(|n| n.name == w.0) {
+                        w.0 = n.path.display().to_string();
+                    }
+                }
                 self.hits_for = None;
                 self.vault = v;
                 self.vault_input = root.display().to_string();
@@ -392,14 +389,24 @@ impl App {
                 let start = self.vault.find("Hometab").or_else(|| self.vault.find(showcase::SHOWCASE)).or(if self.vault.notes.is_empty() { None } else { Some(0) });
                 self.select(start, false);
                 self.status = format!("Opened {} notes", self.vault.notes.len());
-                if self.screenshot.is_none() {
-                    if let Some(f) = last_vault_file() {
-                        let _ = std::fs::create_dir_all(f.parent().unwrap());
-                        let _ = std::fs::write(f, root.display().to_string());
-                    }
-                }
             }
             Err(e) => self.status = format!("Couldn't open that folder: {e}"),
+        }
+    }
+
+    /// Pick up what other programs changed while the window was in the background.
+    fn rescan(&mut self) {
+        self.flush();
+        let open = |a: &App| a.current.map(|i| a.vault.notes[i].text.clone());
+        let before = open(self);
+        self.vault.rescan();
+        pictures::open_vault(&self.vault.root, self.vault.files.iter().cloned());
+        self.sync_current();
+        if open(self) != before {
+            self.live = None;
+            self.slash = None;
+            self.undo.clear();
+            self.block = None;
         }
     }
 
@@ -511,13 +518,28 @@ impl App {
         if let Some(e) = failed {
             self.status = e;
             self.dirty_since = Some(Instant::now());
+        } else if let Some(title) = self.vault.kept.take() {
+            self.status = format!("Another program changed {title} too. Your text is saved; the other version is in .trash");
         } else if self.status.starts_with(COULD_NOT_SAVE) {
             self.status = "Saved".into();
         }
     }
 
     fn open_link(&mut self, target: &str, new_tab: bool) {
-        let i = match self.vault.find(target) {
+        // [text](Note.md) starts at the open note's folder, [[Note]] at the top of the vault.
+        let near = target.strip_suffix(".md").map(|t| {
+            let mut path: Vec<&str> = self.current.map(|i| self.vault.notes[i].folder()).unwrap_or("").split('/').collect();
+            for part in t.split('/').filter(|p| *p != ".") {
+                if part == ".." {
+                    path.pop();
+                } else {
+                    path.push(part);
+                }
+            }
+            path.retain(|p| !p.is_empty());
+            path.join("/")
+        });
+        let i = match near.as_ref().and_then(|n| self.vault.find(n)).or_else(|| self.vault.find(target)) {
             Some(i) => Some(i),
             // A picture, PDF and so on: never make a note with its name.
             None if pictures::is_file(target) => {
@@ -531,7 +553,7 @@ impl App {
                 }
                 return;
             }
-            None => match self.vault.create(target, "") {
+            None => match self.vault.create(near.as_deref().unwrap_or(target), "") {
                 Ok(i) => {
                     self.status = format!("Created {target}");
                     Some(i)
@@ -581,6 +603,7 @@ impl App {
                 self.set.icons.retain(|i| i.0 != path);
                 self.set.order.retain(|o| *o != path);
                 self.set.colors.retain(|c| c.0 != path);
+                self.set.widths.retain(|w| w.0 != path);
                 self.icon_map.remove(&files::key(name, false));
                 self.save_settings();
                 // The open tab and the place in the history stay where they are when another note goes.
@@ -622,8 +645,8 @@ impl App {
     }
 
     fn bookmarked(&self, i: usize) -> bool {
-        let path = self.vault.notes[i].path.display().to_string();
-        self.set.bookmarks.contains(&path)
+        let path = self.vault.notes[i].path.as_os_str();
+        self.set.bookmarks.iter().any(|b| path == b.as_str())
     }
 
     fn bookmark(&mut self, i: usize) {
@@ -638,7 +661,7 @@ impl App {
 
     /// Bookmarked notes of this vault, in the order they were added.
     fn bookmarks(&self) -> Vec<usize> {
-        self.set.bookmarks.iter().filter_map(|b| self.vault.notes.iter().position(|n| n.path.display().to_string() == *b)).collect()
+        self.set.bookmarks.iter().filter_map(|b| self.vault.notes.iter().position(|n| n.path.as_os_str() == b.as_str())).collect()
     }
 
     fn set_loc(&mut self, l: Loc) {
@@ -662,8 +685,10 @@ impl App {
     }
 
     fn note_width(&self) -> f32 {
-        let name = self.current.map(|i| self.vault.notes[i].name.as_str()).unwrap_or("");
-        self.set.widths.iter().find(|(n, _)| n == name).map(|w| w.1).or_else(|| self.vault_widths.get(name).copied()).unwrap_or(self.set.width)
+        let own = self.current.map(|i| &self.vault.notes[i]).and_then(|n| {
+            self.set.widths.iter().find(|w| n.path.as_os_str() == w.0.as_str()).map(|w| w.1).or_else(|| self.vault_widths.get(&n.name).copied())
+        });
+        own.unwrap_or(self.set.width)
     }
 
     /// Run a command from the palette, the "/" menu, the ribbon or the toolbar.
@@ -717,8 +742,8 @@ impl App {
             }
             "app:width-reset" => {
                 if let Some(i) = self.current {
-                    let n = self.vault.notes[i].name.clone();
-                    self.set.widths.retain(|w| w.0 != n);
+                    let path = self.vault.notes[i].path.display().to_string();
+                    self.set.widths.retain(|w| w.0 != path);
                     self.save_settings();
                 }
             }
@@ -911,7 +936,6 @@ impl App {
     fn status_bar(&mut self, ctx: &egui::Context) {
         let Some(i) = self.current else { return };
         let p = pal();
-        let name = self.vault.notes[i].name.clone();
         let mut w = self.note_width();
         let mut changed = false;
         let slider = self.on("custom-note-width") && self.set.is(F::WidthSlider) && self.set.is(F::Readable);
@@ -948,8 +972,9 @@ impl App {
             self.run(ctx, "app:toggle-mode");
         }
         if changed {
-            self.set.widths.retain(|x| x.0 != name);
-            self.set.widths.push((name, w.round()));
+            let path = self.vault.notes[i].path.display().to_string();
+            self.set.widths.retain(|x| x.0 != path);
+            self.set.widths.push((path, w.round()));
             self.save_settings();
         }
     }
@@ -1050,6 +1075,11 @@ impl App {
         }
         let p = pal();
         self.sync_current();
+        let focused = ctx.input(|i| i.focused);
+        if focused && !std::mem::replace(&mut self.focused, focused) {
+            self.rescan();
+        }
+        self.focused = focused;
         self.shortcuts(&ctx);
         self.sync_current();
         if self.hide_cursor {
@@ -1476,6 +1506,55 @@ mod tests {
 
     /// A note whose file can't be written keeps its text through a tab change and is saved once it can be.
     #[test]
+    fn names_links_and_other_programs() {
+        let mut app = App::new(Some(PathBuf::from("unused.png")));
+        for n in ["Box/In", "Box/Sub/Deep", "In"] {
+            app.vault.create(n, "x").unwrap();
+        }
+        let open = |a: &mut App, n: &str| {
+            let i = a.vault.notes.iter().position(|x| x.name == n);
+            a.select(i, false);
+        };
+        let name = |a: &App| a.vault.notes[a.current.unwrap()].name.clone();
+        // A name with nothing usable in it changes nothing.
+        open(&mut app, "Box/In");
+        app.rename = "???".into();
+        app.rename_current();
+        assert_eq!((name(&app).as_str(), app.rename.as_str()), ("Box/In", "In"));
+        // [text](x.md) starts at the note's own folder.
+        for (link, to) in [("Sub/Deep.md", "Box/Sub/Deep"), ("../In.md", "Box/In"), ("../../In.md", "In"), ("Box/In.md", "Box/In"), ("./New.md", "Box/New")] {
+            app.open_link(link, false);
+            assert_eq!(name(&app), to, "{link}");
+        }
+        // Widths belong to one note of one vault; ones an older version saved by name find their note.
+        app.set.widths = vec![("Box/In".into(), 70.0), ("Elsewhere".into(), 20.0)];
+        let root = app.vault.root.clone();
+        app.trash_note(showcase::SHOWCASE);
+        app.open_vault(root.clone());
+        assert!(app.vault.find(showcase::SHOWCASE).is_none(), "the showcase came back");
+        open(&mut app, "Box/In");
+        assert_eq!((app.note_width(), app.set.widths[0].0.clone()), (70.0, app.vault.notes[app.current.unwrap()].path.display().to_string()));
+        open(&mut app, "In");
+        assert_eq!(app.note_width(), app.set.width);
+        // Coming back to the window shows what changed meanwhile, in the open note too.
+        std::fs::write(root.join("In.md"), "from the phone").unwrap();
+        std::fs::write(root.join("A first.md"), "new").unwrap();
+        app.undo.push("x".into());
+        app.rescan();
+        assert_eq!((name(&app).as_str(), app.vault.notes[app.current.unwrap()].text.as_str(), app.undo.len()), ("In", "from the phone", 0));
+        assert!(app.vault.find("A first").is_some());
+        // Changed in both places: ours stays, and a message says where the other one is.
+        std::fs::write(root.join("In.md"), "phone again, longer").unwrap();
+        let i = app.current.unwrap();
+        app.vault.notes[i].modified = SystemTime::UNIX_EPOCH;
+        app.vault.notes[i].text = "typed".into();
+        app.touch(i);
+        app.rescan();
+        assert!(app.status.contains("other version is in .trash"), "{}", app.status);
+        assert_eq!((std::fs::read_to_string(root.join("In.md")).unwrap(), std::fs::read_to_string(root.join(".trash/In.md")).unwrap()), ("typed".into(), "phone again, longer".into()));
+    }
+
+    #[test]
     fn failed_saves_are_retried() {
         let mut app = App::new(Some(PathBuf::from("unused.png")));
         let a = app.vault.create("Locked", "old").unwrap();
@@ -1505,7 +1584,7 @@ mod tests {
         lock(false);
         app.flush();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
-        assert!(app.dirty_since.is_none() && app.status == "Saved");
+        assert!(app.dirty_since.is_none() && app.status.contains("other version is in .trash"));
         // A link to a file never makes a note.
         let n = app.vault.notes.len();
         app.open_link("photo.png", false);

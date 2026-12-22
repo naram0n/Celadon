@@ -467,11 +467,11 @@ fn pieces(text: &str, icons_on: bool) -> Vec<Piece> {
                 continue;
             }
         }
-        if ch == '[' {
+        if ch == '[' || rest.starts_with("![") {
             if let Some(m) = rest.find("](") {
                 if let Some(e) = rest[m + 2..].find(')') {
                     flush(&mut buf, &mut out, &st);
-                    out.push(Piece::Url(rest[1..m].to_string(), rest[m + 2..m + 2 + e].to_string()));
+                    out.push(address(rest[..m].trim_start_matches('!').strip_prefix('[').unwrap(), &rest[m + 2..m + 2 + e], ch == '!'));
                     rest = &rest[m + 3 + e..];
                     continue;
                 }
@@ -563,6 +563,29 @@ fn pieces(text: &str, icons_on: bool) -> Vec<Piece> {
     }
     flush(&mut buf, &mut out, &st);
     out
+}
+
+/// `[label](url)`, or a picture when `embed`: something on the web, or a note or file of the vault ("My%20note.md#part").
+fn address(label: &str, url: &str, embed: bool) -> Piece {
+    let scheme = url.split_once(':').is_some_and(|(s, _)| s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)));
+    let label = if label.is_empty() { url } else { label }.to_string();
+    if scheme || url.starts_with("www.") {
+        return Piece::Url(label, url.to_string());
+    }
+    let path = url.split(" \"").next().unwrap().trim().trim_start_matches('<').trim_end_matches('>');
+    let path = plain(path.split('#').next().unwrap());
+    if embed && pictures::is_picture(&path) { Piece::Image(path, label.rsplit('|').next().unwrap().to_string()) } else { Piece::Link(path, label) }
+}
+
+/// "%20" and the like as the characters they stand for.
+fn plain(s: &str) -> String {
+    let (mut out, mut k) = (Vec::new(), 0);
+    while k < s.len() {
+        let code = s.as_bytes()[k..].strip_prefix(b"%").and_then(|r| u8::from_str_radix(std::str::from_utf8(r.get(..2)?).ok()?, 16).ok());
+        out.push(code.unwrap_or(s.as_bytes()[k]));
+        k += if code.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 fn small_digits(s: &str, sup: bool) -> String {
@@ -740,6 +763,13 @@ mod tests {
         assert!(matches!(&pieces("[[a.png]] ![[Note]]", true)[..], [Piece::Link(..), Piece::Text(..), Piece::Link(..)]));
         assert!(ps.iter().any(|p| matches!(p, Piece::Url(l, u) if l == "t" && u == "http://u")));
         assert!(ps.iter().any(|p| matches!(p, Piece::Text(s, st) if s.contains("2*3") && !st.italic)));
+        for (src, target) in [("[a](My%20note.md#part)", "My note.md"), ("[a](<../B c.md>)", "../B c.md"), ("[a](x/B.md \"T\")", "x/B.md"), ("![a](b.pdf)", "b.pdf"), ("[a](50%.md)", "50%.md")] {
+            assert!(matches!(&pieces(src, true)[..], [Piece::Link(t, l)] if t == target && l == "a"), "{src}");
+        }
+        assert!(matches!(&pieces("![x|300](../b%20c.png)", true)[..], [Piece::Image(t, s)] if t == "../b c.png" && s == "300"));
+        for web in ["![](https://a.b/c.png)", "[a](mailto:x@y.z)", "[a](obsidian://open)", "[a](www.a.b)"] {
+            assert!(matches!(&pieces(web, true)[..], [Piece::Url(..)]), "{web}");
+        }
         assert_eq!(small_digits("12", true) + &small_digits("0", false), "¹²₀");
         assert_eq!(align_of("<center>hi</center>").0, "hi");
     }

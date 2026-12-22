@@ -1,6 +1,8 @@
 //! The vault: a folder of Markdown notes on disk.
 
+use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -26,6 +28,7 @@ impl Note {
     }
 }
 
+#[derive(Default)]
 pub struct Vault {
     pub root: PathBuf,
     pub notes: Vec<Note>,
@@ -35,17 +38,32 @@ pub struct Vault {
     pub folders: Vec<String>,
     /// Goes up on every change, so search results know when they are stale.
     pub rev: u32,
+    /// Title of the last note whose other version, changed by another program, went to .trash.
+    pub kept: Option<String>,
 }
 
 impl Vault {
     pub fn open(root: PathBuf) -> std::io::Result<Self> {
         fs::create_dir_all(&root)?;
-        let mut v = Self { root, notes: Vec::new(), files: Vec::new(), folders: Vec::new(), rev: 0 };
-        let root = v.root.clone();
-        collect(&root, &root, &mut v);
-        v.notes.sort_by_key(|n| n.name.to_lowercase());
-        v.folders.sort_by_key(|f| f.to_lowercase());
+        let mut v = Self { root, ..Default::default() };
+        v.rescan();
         Ok(v)
+    }
+
+    /// Bring the lists up to date with the disk. Only files with another date are read again; text not saved yet stays.
+    pub fn rescan(&mut self) {
+        if !self.root.is_dir() {
+            return; // a drive that is gone for a moment doesn't empty the vault
+        }
+        let mut old: HashMap<PathBuf, Note> = self.notes.drain(..).map(|n| (n.path.clone(), n)).collect();
+        self.files.clear();
+        self.folders.clear();
+        let root = self.root.clone();
+        collect(&root, &root, self, &mut old);
+        self.notes.extend(old.into_values().filter(|n| n.unsaved));
+        self.notes.sort_by_key(|n| n.name.to_lowercase());
+        self.folders.sort_by_key(|f| f.to_lowercase());
+        self.rev += 1;
     }
 
     /// Find a note by link target: full relative name or bare title, case-insensitive.
@@ -121,10 +139,14 @@ impl Vault {
     pub fn save(&mut self, i: usize) -> std::io::Result<()> {
         self.rev += 1;
         let path = self.notes[i].path.clone();
-        if disk_time(&path) > self.notes[i].modified {
+        let disk = disk_time(&path);
+        // (Any other date: a sync tool or backup may put an older file back.)
+        if disk != self.notes[i].modified && path.exists() {
             fs::copy(&path, self.trash_path(self.notes[i].title())?)?;
+            self.notes[i].modified = disk; // trying again doesn't copy it again
+            self.kept = Some(self.notes[i].title().to_string());
         }
-        fs::write(&path, &self.notes[i].text)?;
+        write_safe(&path, &self.notes[i].text)?;
         self.notes[i].modified = disk_time(&path);
         self.notes[i].unsaved = false;
         Ok(())
@@ -134,7 +156,7 @@ impl Vault {
     pub fn refresh(&mut self, i: usize) {
         let n = &mut self.notes[i];
         let t = disk_time(&n.path);
-        if t > n.modified && !n.unsaved {
+        if t != n.modified && !n.unsaved {
             if let Ok(text) = fs::read_to_string(&n.path) {
                 (n.text, n.modified) = (text, t);
                 self.rev += 1;
@@ -285,7 +307,31 @@ fn disk_time(p: &Path) -> SystemTime {
     fs::metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-fn collect(root: &Path, dir: &Path, v: &mut Vault) {
+/// Replace a file in one step, so a crash or power cut leaves the old text or the new, never half of it.
+pub fn write_safe(path: &Path, text: &str) -> std::io::Result<()> {
+    let path = &fs::canonicalize(path).unwrap_or_else(|_| path.into()); // a link stays a link
+    let part = path.with_file_name(format!(".vault-notes-{}.part", std::process::id()));
+    let mut f = fs::File::create(&part)?;
+    // The new file stands for the old one: same creation date, same permissions.
+    if let Ok(old) = fs::metadata(path) {
+        #[cfg(windows)]
+        if let Ok(t) = old.created() {
+            use std::os::windows::fs::FileTimesExt;
+            let _ = f.set_times(fs::FileTimes::new().set_created(t));
+        }
+        #[cfg(unix)]
+        let _ = f.set_permissions(old.permissions());
+    }
+    let written = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
+    drop(f);
+    // A program that has the file open may allow writing into it, but not replacing it.
+    let done = written.and_then(|_| fs::rename(&part, path).or_else(|_| fs::write(path, text)));
+    let _ = fs::remove_file(&part);
+    done
+}
+
+/// `old`: the notes as they are known, taken out as their files are found.
+fn collect(root: &Path, dir: &Path, v: &mut Vault, old: &mut HashMap<PathBuf, Note>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let p = e.path();
@@ -296,11 +342,16 @@ fn collect(root: &Path, dir: &Path, v: &mut Vault) {
         let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
         if p.is_dir() {
             v.folders.push(rel);
-            collect(root, &p, v);
+            collect(root, &p, v, old);
         } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")) {
+            let (known, modified) = (old.remove(&p), disk_time(&p));
+            if let Some(n) = known.filter(|n| n.unsaved || n.modified == modified) {
+                v.notes.push(n);
+                continue;
+            }
             // Files that aren't UTF-8 text are left out: showing them empty would risk saving them empty.
             let Ok(text) = fs::read_to_string(&p) else { continue };
-            v.notes.push(Note { name: rel[..rel.len() - 3].to_string(), modified: disk_time(&p), path: p, text, unsaved: false });
+            v.notes.push(Note { name: rel[..rel.len() - 3].to_string(), modified, path: p, text, unsaved: false });
         } else {
             v.files.push(rel);
         }
@@ -309,9 +360,14 @@ fn collect(root: &Path, dir: &Path, v: &mut Vault) {
 
 /// Strip characters Windows won't allow in file names; keep "/" for folders, but never climb out of the vault.
 pub fn clean_name(name: &str) -> String {
-    let s: String = name.chars().filter(|c| !matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).collect();
-    let s = s.split('/').map(str::trim).filter(|p| !p.is_empty() && *p != "." && *p != "..").collect::<Vec<_>>().join("/");
+    let s = name.split('/').map(clean_part).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
     if s.is_empty() { "Untitled".into() } else { s }
+}
+
+/// One part of a name; "" when nothing in it is allowed. Names that start with a dot are hidden files, which aren't shown.
+pub fn clean_part(part: &str) -> String {
+    let s: String = part.chars().filter(|c| !matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).collect();
+    s.trim().trim_start_matches(['.', ' ']).to_string()
 }
 
 #[cfg(test)]
@@ -359,6 +415,55 @@ mod tests {
         assert_eq!(again.notes.len(), 2);
         assert!(again.folders.contains(&"Empty".to_string()));
         assert_eq!(clean_name("../../x: y"), "x y");
+        assert_eq!((clean_name(".Plan/ .b.c"), clean_part("?.")), ("Plan/b.c".to_string(), String::new()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn other_programs_changes_are_kept() {
+        let dir = std::env::temp_dir().join(format!("vault-notes-other-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut v = Vault::open(dir.clone()).unwrap();
+        for n in ["Old", "Gone", "Typed"] {
+            v.create(n, "mine").unwrap();
+        }
+        // An older file that was put back counts as a change too, and is copied once however often saving is tried.
+        let old = dir.join("Old.md");
+        let restore = |text: &str| {
+            fs::write(&old, text).unwrap();
+            fs::File::options().write(true).open(&old).unwrap().set_modified(SystemTime::now() - std::time::Duration::from_secs(9999)).unwrap();
+        };
+        restore("restored");
+        let created = fs::metadata(&old).unwrap().created().ok();
+        let lock = |on: bool| {
+            let mut p = fs::metadata(&old).unwrap().permissions();
+            p.set_readonly(on);
+            fs::set_permissions(&old, p).unwrap();
+        };
+        let i = v.find("Old").unwrap();
+        (v.notes[i].text, v.notes[i].unsaved) = ("typed".into(), true);
+        lock(true);
+        let failed = v.save(i).is_err() && v.save(i).is_err();
+        lock(false);
+        v.save(i).unwrap();
+        assert!(failed || cfg!(unix)); // there a file that can't be written can still be replaced
+        assert_eq!((fs::read_to_string(&old).unwrap(), fs::read_to_string(dir.join(".trash/Old.md")).unwrap()), ("typed".into(), "restored".into()));
+        assert!(cfg!(unix) || fs::metadata(&old).unwrap().created().ok() == created);
+        assert!(!dir.join(".trash/Old 1.md").exists() && v.kept.take().as_deref() == Some("Old"));
+        restore("restored again");
+        // Looking again finds new, changed and deleted files, and leaves text that isn't saved yet alone.
+        fs::create_dir(dir.join("New")).unwrap();
+        fs::write(dir.join("New/Phone.md"), "from the phone").unwrap();
+        fs::remove_file(dir.join("Gone.md")).unwrap();
+        fs::remove_file(dir.join("Typed.md")).unwrap();
+        let i = v.find("Typed").unwrap();
+        (v.notes[i].text, v.notes[i].unsaved) = ("typed".into(), true);
+        v.rescan();
+        let all: Vec<(&str, &str)> = v.notes.iter().map(|n| (n.name.as_str(), n.text.as_str())).collect();
+        assert_eq!(all, [("New/Phone", "from the phone"), ("Old", "restored again"), ("Typed", "typed")]);
+        assert_eq!(v.folders, ["New"]);
+        // Nothing is left behind next to the notes.
+        assert!(fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".part")));
         let _ = fs::remove_dir_all(&dir);
     }
 }

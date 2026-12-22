@@ -607,20 +607,44 @@ fn cell(c: &Y) -> Y {
     map(&[("text", text), ("icon", icon), ("color", c.str("color").unwrap_or("")), ("fill", c.str("fill").unwrap_or(""))])
 }
 
-/// The block's values in the one shape the drawings and editors use (the plugin's `normalize`), and whether all of it was understood.
+/// The block's values, and whether all of it was understood and would still be there after writing it back.
 fn read(kind: &str, body: &str) -> (Y, bool) {
     if kind == "sankey" {
         return (sankey::read(body), true);
     }
     let (o, ok) = yaml::parse(body);
+    let y = normalize(kind, &o);
+    let mut kept = Vec::new();
+    values(&yaml::parse(&write(kind, &y)).0, &mut kept);
+    let mut had = Vec::new();
+    values(&o, &mut had);
+    let ok = ok && had.iter().all(|v| kept.iter().position(|k| k == v).map(|i| kept.swap_remove(i)).is_some());
+    (y, ok)
+}
+
+/// Every text and number in `y`; ones that mean the same ("1,5" and "1.5", "tick" and "check") come out the same.
+fn values(y: &Y, out: &mut Vec<String>) {
+    match y {
+        Y::S(s) => out.extend(y.text().map(|_| match (number(s), graphs::icon_alias(s)) {
+            (Some(n), _) => n.to_string(),
+            (_, Some(icon)) => icon.into(),
+            _ => s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(),
+        })),
+        Y::L(l) => l.iter().for_each(|v| values(v, out)),
+        Y::M(m) => m.iter().for_each(|(_, v)| values(v, out)),
+    }
+}
+
+/// The one shape the drawings and editors use (the plugin's `normalize`).
+fn normalize(kind: &str, o: &Y) -> Y {
     let raw_notes = match o.get("notes") {
         Some(Y::S(s)) => s.as_str(),
         _ => "",
     };
     let mut y = map(&[("title", o.str("title").unwrap_or("")), ("subtitle", o.str("subtitle").unwrap_or("")), ("notes", raw_notes)]);
     if kind == "warframe-build" {
-        warframe::read(&o, &mut y);
-        return (y, ok);
+        warframe::read(o, &mut y);
+        return y;
     }
     let take = |key: &str, max: usize| o.list(key).into_iter().take(max);
     let text = |v: Option<&str>| Y::S(v.unwrap_or("").into());
@@ -677,7 +701,7 @@ fn read(kind: &str, body: &str) -> (Y, bool) {
             y.set("overlaps", Y::L(o.list("overlaps").iter().map(|x| overlap(&sets(x), x.label().unwrap_or(""), x.str("color").unwrap_or(""))).collect()));
         }
     }
-    (y, ok)
+    y
 }
 
 /// "key:" and its items; an empty item is only a dash.
@@ -783,6 +807,16 @@ mod tests {
         // Text that isn't understood stops writing.
         for bad in ["title: a\nwhat is this\nsteps: 3", "title: a # comment", "cells:\n  - [a,\n     b]", "- a"] {
             assert!(!read("grid", bad).1, "{bad}");
+        }
+        // So does text that would be gone after writing: comments, unknown fields, too many items, values that aren't numbers.
+        let many = |n: usize| format!("segments:{}", "\n  - name: A\n    value: 1".repeat(n));
+        assert!(read("pie", &many(12)).1 && !read("pie", &many(13)).1);
+        for (kind, bad) in [("pie", "# mine\ntitle: a"), ("pie", "title: a\nowner: me"), ("pie", "segments:\n  - value: 12%"), ("scale", "steps: 40"), ("warframe-build", "focus: Zenurik")] {
+            assert!(!read(kind, bad).1, "{bad}");
+        }
+        // Other ways to write the same thing are fine.
+        for (kind, good) in [("pie", "segments:\n  - {label: A, value: \"1,50\"}"), ("grid", "cells:\n  - [{icon: Yes}, x y]"), ("radar", "color: red\naxes:\n  - name: A\n    value: 2"), ("warframe-build", "hidden: [Mods]\nnotes: |\n  a\n   \n  b")] {
+            assert!(read(kind, good).1, "{good}");
         }
     }
 

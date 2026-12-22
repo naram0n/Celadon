@@ -129,16 +129,16 @@ pub fn open_vault(root: &Path, files: impl Iterator<Item = String>) {
     *FILES.write().unwrap() = (root.to_path_buf(), files.collect());
 }
 
-/// The file an embed or link means: its path in the vault, or only its name, in any letter case.
+/// The file an embed or link means: its path in the vault, or only the end of it, in any letter case.
 pub fn find(target: &str) -> Option<PathBuf> {
     let files = FILES.read().unwrap();
     find_in(&files.1, target).map(|f| files.0.join(f))
 }
 
 fn find_in<'a>(files: &'a [String], target: &str) -> Option<&'a String> {
-    let t = target.trim().trim_start_matches("./").replace('\\', "/").to_lowercase();
-    let name = |f: &str| f.rsplit('/').next().unwrap_or(f).to_lowercase();
-    files.iter().find(|f| f.to_lowercase() == t).or_else(|| files.iter().find(|f| name(f) == t))
+    let t = target.trim().replace('\\', "/").to_lowercase();
+    let t = t.trim_start_matches("../").trim_start_matches("./");
+    files.iter().find(|f| f.to_lowercase() == t).or_else(|| files.iter().find(|f| f.to_lowercase().strip_suffix(t).is_some_and(|d| d.ends_with('/'))))
 }
 
 fn has_ending(target: &str, endings: &[&str]) -> bool {
@@ -173,7 +173,8 @@ mod tests {
         assert_eq!(find_in(&files, "cover one.png"), Some(&files[0]));
         assert_eq!(find_in(&files, "Art/b.webp"), Some(&files[2]));
         assert_eq!(find_in(&files, "b.webp"), Some(&files[1]));
-        assert_eq!(find_in(&files, "c.png"), None);
+        assert_eq!(find_in(&files, "../art/cover one.png"), Some(&files[0]));
+        assert_eq!((find_in(&files, "c.png"), find_in(&files, "one.png")), (None, None));
         assert!(is_file("x.PDF") && is_picture("a.b.jpeg") && !is_file("Version 1.2") && !is_file("Note"));
         assert_eq!(size("300"), Some((300.0, None)));
         assert_eq!(size("300x200"), Some((300.0, Some(200.0))));
