@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window behind the app
 //! Vault Notes: a local Markdown notes app laid out like the person's vault: a drill-down explorer with search,
-//! their ribbon, an editing toolbar, "/" commands, a command palette, graph code blocks and their plugins' features.
+//! an editing toolbar, "/" commands, a command palette, graph code blocks and their plugins' features.
 
 mod blocks;
 mod chrome;
@@ -8,13 +8,18 @@ mod editor;
 mod files;
 mod graphs;
 mod icons;
+mod ink;
 mod markdown;
+mod math;
 mod note;
 mod pictures;
+mod player;
 mod plugins;
 mod sankey;
 mod settings;
 mod showcase;
+mod toolbar;
+mod typeface;
 mod vault;
 mod warframe;
 mod yaml;
@@ -22,7 +27,7 @@ mod yaml;
 use eframe::egui::{self, text::CCursor, text_selection::CCursorRange, Color32, FontFamily, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use settings::{app_dir, in_folders, Page, Settings, F, RIBBON};
+use settings::{app_dir, in_folders, Page, Settings, F};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -105,9 +110,15 @@ fn fonts(ctx: &egui::Context) {
             Err(_) => {}
         }
     }
+    // Twitter's emoji as vectors (see emoji/README.md), before egui's own black and white ones.
+    defs.font_data.insert("emoji".into(), Arc::new(typeface::emoji_font()));
+    for f in defs.families.values_mut() {
+        f.insert(1.min(f.len()), "emoji".into());
+    }
     defs.font_data.insert("lucide".into(), Arc::new(egui::FontData::from_static(include_bytes!("lucide/lucide.ttf"))));
     defs.families.insert(FontFamily::Name("lucide".into()), vec!["lucide".into()]);
     ctx.set_fonts(defs);
+    typeface::color_text_emoji(ctx);
 }
 
 fn style(ctx: &egui::Context) {
@@ -222,12 +233,28 @@ struct App {
     block: Option<usize>,
     /// Heights of the reading view's pieces when last drawn, by a hash of what they show.
     heights: HashMap<u64, f32>,
+    player: player::Player,
     /// For the next frame: start typing in the note; show it from its top.
     focus_note: bool,
+    /// Give the keyboard back to the text.
+    type_on: bool,
+    /// The toolbar is folded up to its arrow; opening a note unfolds it.
+    folded: bool,
     to_top: bool,
     /// Zoom last frame, to notice Ctrl+plus and Ctrl+minus.
     zoom_seen: f32,
     brush: Option<&'static str>,
+    /// The toolbar's last picked text and highlight colors, and what is typed in its font list.
+    ink: String,
+    mark: String,
+    font_query: String,
+    previews: Option<typeface::Previews>,
+    /// The message on show and since when.
+    toast: (String, f64),
+    /// The windows for drawing an equation and for symbols or emoji.
+    board: Option<ink::Board>,
+    ink_reader: Option<ink::Reader>,
+    picker: Option<toolbar::Picker>,
     hide_cursor: bool,
     screenshot: Option<PathBuf>,
     frames: u64,
@@ -310,10 +337,21 @@ impl App {
             undo: Vec::new(),
             block: None,
             heights: HashMap::new(),
+            player: Default::default(),
             focus_note: false,
+            type_on: false,
+            folded: false,
             to_top: false,
             zoom_seen: 1.0,
             brush: None,
+            ink: editor::FONT_COLOR.into(),
+            mark: "#ffd000".into(),
+            font_query: String::new(),
+            previews: None,
+            toast: Default::default(),
+            board: None,
+            ink_reader: None,
+            picker: None,
             hide_cursor: false,
             screenshot,
             frames: 0,
@@ -388,7 +426,7 @@ impl App {
                 // The person's vault opens "Hometab" on start; otherwise the showcase.
                 let start = self.vault.find("Hometab").or_else(|| self.vault.find(showcase::SHOWCASE)).or(if self.vault.notes.is_empty() { None } else { Some(0) });
                 self.select(start, false);
-                self.status = format!("Opened {} notes", self.vault.notes.len());
+                self.status.clear();
             }
             Err(e) => self.status = format!("Couldn't open that folder: {e}"),
         }
@@ -453,6 +491,7 @@ impl App {
             self.tabs[self.active] = tab;
             self.active
         };
+        self.folded = false;
         self.history.truncate(self.hist_pos + 1);
         if self.history.last() != Some(&name) {
             self.history.push(name);
@@ -691,7 +730,7 @@ impl App {
         own.unwrap_or(self.set.width)
     }
 
-    /// Run a command from the palette, the "/" menu, the ribbon or the toolbar.
+    /// Run a command from the palette, the "/" menu or the toolbar.
     fn run(&mut self, ctx: &egui::Context, id: &str) {
         match id {
             "app:new-note" => self.new_note(),
@@ -735,6 +774,11 @@ impl App {
                     let name = self.vault.notes[i].name.clone();
                     self.trash_note(&name);
                 }
+            }
+            "app:equation" | "app:symbols" | "app:emoji" if self.current.is_none() => self.status = "Open a note first".into(),
+            "app:equation" => self.board = Some(self.board.take().unwrap_or_default()),
+            "app:symbols" | "app:emoji" => {
+                self.picker.get_or_insert_default().show(id == "app:emoji");
             }
             "app:close" => {
                 let a = self.active;
@@ -1019,8 +1063,14 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.draw(ui);
+        // A video stops when its note is left.
+        let note = self.current.filter(|_| !self.editing).map(|i| &self.vault.notes[i].name);
+        if self.player.playing.as_ref().is_some_and(|p| Some(&p.0) != note) {
+            self.player.playing = None;
+        }
+        self.player.place(ui.ctx(), frame);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1044,6 +1094,7 @@ impl App {
     /// One frame of the whole window (apart from eframe, so tests can run it without one).
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        typeface::load(&ctx);
         let light = match self.set.scheme.as_str() {
             "light" => true,
             "system" => ctx.system_theme() == Some(egui::Theme::Light),
@@ -1087,9 +1138,6 @@ impl App {
         }
 
         let (panel, bg) = (egui::Frame::new().fill(p.panel), egui::Frame::new().fill(p.bg));
-        if self.set.is(F::Ribbon) {
-            egui::Panel::left("ribbon").exact_size(44.0).resizable(false).frame(panel).show(ui, |ui| self.ribbon(ui));
-        }
         if self.left_open {
             // The original's sidebar takes about a fifth of the window.
             let width = (ctx.content_rect().width() * 0.19).clamp(280.0, 490.0);
@@ -1100,7 +1148,7 @@ impl App {
             egui::Panel::top("header").exact_size(38.0).show_separator_line(false).frame(bg).show(ui, |ui| self.view_header(ui));
         }
         if self.current.is_some() && self.on("editing-toolbar") && self.set.is(F::Toolbar) {
-            egui::Panel::top("toolbar").exact_size(38.0).show_separator_line(false).frame(bg).show(ui, |ui| self.toolbar(ui));
+            egui::Panel::top("toolbar").exact_size(if self.folded { toolbar::FOLDED } else { toolbar::HEIGHT }).show_separator_line(false).frame(panel).show(ui, |ui| self.toolbar(ui));
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| match self.current {
             Some(i) => self.note_body(ui, i),
@@ -1108,10 +1156,28 @@ impl App {
         });
         self.status_bar(&ctx);
         if !self.status.is_empty() && self.screenshot.is_none() {
-            egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::RIGHT_TOP, [-16.0, 90.0]).interactable(false).show(&ctx, |ui| {
-                ui.label(RichText::new(&self.status).size(12.0).color(p.faint));
+            let now = ctx.input(|i| i.time);
+            if self.toast.0 != self.status {
+                self.toast = (self.status.clone(), now);
+            }
+            egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -40.0]).order(egui::Order::Tooltip).interactable(false).show(&ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(ctx.content_rect().width() * 0.7);
+                    ui.add(egui::Label::new(RichText::new(&self.status).color(p.text)).wrap_mode(if self.status.len() < 90 { egui::TextWrapMode::Extend } else { egui::TextWrapMode::Wrap }));
+                });
             });
+            // Gone after a time to read it; a note that can't be saved stays on show.
+            let left = 3.0 + self.status.len() as f64 / 20.0 - (now - self.toast.1);
+            if self.status.starts_with(COULD_NOT_SAVE) {
+            } else if left <= 0.0 {
+                self.status.clear();
+                self.toast.0.clear();
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(left));
+            }
         }
+        self.board_window(&ctx);
+        self.picker_window(&ctx);
         self.command_palette(&ctx);
         self.confirm_dialog(&ctx);
         self.ask_dialog(&ctx);
@@ -1501,6 +1567,25 @@ mod tests {
         assert!(app.dirty_since.is_some());
         // The same circle again clears the value.
         press(&mut app, hit.unwrap());
+        assert_eq!(app.vault.notes[i].text, block(""));
+        // The trash can in the corner, then Ctrl+Z.
+        open("Scale", false, false);
+        frame(&mut app, vec![]);
+        let trash = (20..60).flat_map(|y| (20..23).map(move |k| Pos2::new(x + 10.0 * k as f32, y as f32 * 10.0))).find(|&pos| {
+            press(&mut app, pos);
+            let gone = !app.vault.notes[i].text.contains("graph-scale");
+            if !gone {
+                app.vault.notes[i].text = block("");
+                app.live = None;
+                open("Scale", false, false);
+                frame(&mut app, vec![]);
+            }
+            gone
+        });
+        assert!(trash.is_some());
+        assert_eq!(app.vault.notes[i].text, "before\nafter\n");
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }]);
         assert_eq!(app.vault.notes[i].text, block(""));
     }
 

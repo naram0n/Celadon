@@ -5,7 +5,8 @@ A local Markdown notes app written in Rust with eframe/egui. A vault is a plain 
 - **Explorer**: one folder at a time, bookmarks, a button that reveals the open note, and a search box that looks inside notes. Right-click a note or folder to rename it, change its icon or text color, or show it in the system's file explorer; notes can also be moved and deleted there. The button with two arrows lets you drag notes and folders into any order, mixed if you like.
 - **Home tab**: a new tab with a search box over all note names.
 - **Reading view you can type in**: click a line and it turns into text; the rest stays formatted. `Ctrl+E` shows the whole note as Markdown.
-- **Editing toolbar** above every note: formatting, headings, text tools, lists, alignment.
+- **Editing toolbar** above every note, in groups like a word processor: any installed font, sizes, colors, lists, sorting, alignment, every Unicode symbol, every emoji (in Twitter's style), and all graphs in two menus (normal and specialty). Bionic reading, readable line length light/dark and the command palette are on it too.
+- **Equations**: draw one with the mouse or a pen and it is written as LaTeX (reading the drawing needs Windows and happens on the computer itself). `$…$` and `$$…$$` are shown as real maths.
 - **Commands**: type `/` while editing, or `Ctrl+P` for the command palette.
 - **Graph blocks**: pie, scale, grid, Venn, nested circles, radar, Sankey and Warframe builds in code blocks, each with an Edit panel and notes. In a Warframe build, click a slot to pick a mod, arcane, ability or shard.
 - **Settings** in the original's layout: Editor, Files and links, Appearance, Hotkeys, core and community plugins. Only options that work here are listed, and a search box finds them.
@@ -17,9 +18,9 @@ Shortcuts: `Ctrl+N` new note, `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+E` edi
 
 ## Plugins
 
-The plugin features are written in Rust; the app does not run JavaScript. Settings lists the original plugins by name; their own code is not part of this project. From a vault made with the original app, this app reads (and never changes) the custom sidebar icons and note widths. Icons you pick here and its other settings live in `%APPDATA%/vault-notes`. The icons are [Lucide](https://lucide.dev)'s (ISC license, `src/lucide/LICENSE`).
+The plugin features are written in Rust; the app does not run JavaScript. Settings lists the original plugins by name; their own code is not part of this project. From a vault made with the original app, this app reads (and never changes) the custom sidebar icons and note widths. Icons you pick here and its other settings live in `%APPDATA%/vault-notes`. The icons are [Lucide](https://lucide.dev)'s (ISC license, `src/lucide/LICENSE`). The emoji are [Twemoji](https://github.com/discord/twemoji), copyright Twitter, Inc. and other contributors, licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) (`src/emoji/LICENSE-GRAPHICS`) and made into a vector font (`src/emoji/README.md`).
 
-Warframe builds use the wiki data the Obsidian Graphs plugin saved in the vault (`wiki-cache.json`). Their pictures are downloaded from wiki.warframe.com with the system's `curl` the first time they are shown, then kept in `%APPDATA%/vault-notes/wiki-images`. Nothing else uses the network, and notes are never sent.
+Warframe builds use the wiki data the Obsidian Graphs plugin saved in the vault (`wiki-cache.json`). Their pictures are downloaded from wiki.warframe.com with the system's `curl` the first time they are shown, then kept in `%APPDATA%/vault-notes/wiki-images`. The pictures of YouTube videos in a note come from i.ytimg.com the same way (`video-images`), and a video only loads YouTube's player (youtube-nocookie.com, on Windows inside the note, else in the browser) once it is clicked. Nothing else uses the network, and notes are never sent.
 
 `MECHANICS.md` lists where sizes, colors and formulas come from.
 

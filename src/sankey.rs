@@ -164,13 +164,13 @@ pub fn draw(ui: &mut egui::Ui, p: &Pal, src: &str) {
     let has_in = |i: usize| d.flows.iter().any(|f| f.to == i);
     let has_out = |i: usize| d.flows.iter().any(|f| f.from == i);
     let (col, top, ky, ncols) = layout(&d, &val);
-    // Real pixels like the plugin: at most the width of the note, in its middle.
-    let k = 1.0;
-    let w = d.w.min(ui.available_width());
+    // The plugin's pixels, a tenth smaller like the other graphs: at most the width of the note, in its middle.
+    let k = 0.9;
+    let w = (d.w * k).min(ui.available_width());
     let fs = d.label_size;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), d.h + fs * 1.5), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), d.h * k + fs * 1.5), egui::Sense::hover());
     let pa = ui.painter_at(rect.expand(2.0));
-    let area = Rect::from_min_size(Pos2::new(rect.center().x - w / 2.0, rect.top() + fs * 0.75), Vec2::new(w, d.h));
+    let area = Rect::from_min_size(Pos2::new(rect.center().x - w / 2.0, rect.top() + fs * 0.75), Vec2::new(w, d.h * k));
     // Labels: before nodes with nothing flowing in, after nodes with nothing flowing out, on top of the others.
     let label = |i: usize| format!("{}: {}", d.nodes[i].name, amount_text(val[i]));
     let size = |i: usize| pa.layout_no_wrap(label(i), FontId::proportional(fs), p.text).size();

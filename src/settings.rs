@@ -24,7 +24,6 @@ pub enum F {
     Confirm,
     QuickFont,
     TabTitle,
-    Ribbon,
     Bookmarks,
     Palette,
     Slash,
@@ -37,7 +36,7 @@ pub enum F {
 }
 
 /// (setting, name in the settings file, label, description, on at first)
-pub const FLAGS: [(F, &str, &str, &str, bool); 28] = [
+pub const FLAGS: [(F, &str, &str, &str, bool); 27] = [
     (F::FocusTabs, "focus-tabs", "Always focus new tabs", "When you open a link in a new tab, switch to it immediately.", true),
     (F::ModeStatus, "mode-status", "Show editing mode in status bar", "Adds an editing mode toggle to the status bar.", true),
     (F::Title, "inline-title", "Inline title", "Displays the filename as a title at the top of the note. Edit it to rename the note.", true),
@@ -49,14 +48,13 @@ pub const FLAGS: [(F, &str, &str, &str, bool); 28] = [
     (F::PairMarkdown, "pair-markdown", "Auto-pair Markdown syntax", "Pairs symbols for bold, italic and code automatically.", true),
     (F::SmartLists, "smart-lists", "Smart lists", "Enter continues a list with the next bullet, number or checkbox.", true),
     (F::Tabs, "indent-tabs", "Indent using tabs", "Tab inserts a tab. Turn off to indent with 4 spaces.", true),
-    (F::Bionic, "bionic", "Bionic reading", "Bolds the start of each word in reading view.", true),
+    (F::Bionic, "bionic-reading", "Bionic reading", "Bolds the start of each word.", false),
     (F::HidePointer, "hide-pointer", "Hide pointer while typing", "The mouse pointer comes back when you move it.", true),
     (F::Relink, "relink", "Automatically update internal links", "Renaming a note also changes the links to it in your other notes.", false),
     (F::AllFiles, "all-files", "Show all file types", "Lists pictures, PDFs and other files in the explorer. They open in their own programs.", true),
     (F::Confirm, "confirm-delete", "Confirm file deletion", "Asks before deleting a file.", true),
     (F::QuickFont, "quick-font", "Quick font size adjustment", "Ctrl+scroll changes the font size.", true),
     (F::TabTitle, "tab-title", "Show tab title bar", "Shows the header with the note's name at the top of the tab.", true),
-    (F::Ribbon, "ribbon", "Show ribbon", "Shows the vertical toolbar on the left side of the window.", true),
     (F::Bookmarks, "bookmarks-on", "Bookmarks", "Keep the notes you use most in one list.", true),
     (F::Palette, "palette-on", "Command palette", "Run any command by typing its name.", true),
     (F::Slash, "slash-on", "Slash commands", "Type / while editing to pick a command.", true),
@@ -72,9 +70,6 @@ const HOTKEYS: [(&str, &str); 8] = [("app:new-note", "Ctrl+N"), ("app:palette", 
 
 /// Community plugins with a settings page of their own.
 const PAGES: [(&str, &str); 2] = [("custom-note-width", "Custom Note Width"), ("editing-toolbar", "Editing Toolbar")];
-
-/// Ribbon buttons, top to bottom.
-pub const RIBBON: [&str; 4] = ["app:theme", "app:palette", "app:random", "app:readable"];
 
 /// The pages under "Options".
 const OPTIONS: [(Page, &str); 9] = [(Page::General, "General"), (Page::Editor, "Editor"), (Page::Files, "Files and links"), (Page::Appearance, "Appearance"), (Page::Home, "Home tab"), (Page::Random, "Random note"), (Page::Hotkeys, "Hotkeys"), (Page::Core, "Core plugins"), (Page::Community, "Community plugins")];
@@ -107,7 +102,6 @@ pub struct Settings {
     pub width: f32,
     pub widths: Vec<(String, f32)>,
     pub disabled: Vec<String>,
-    pub ribbon_hidden: Vec<String>,
     pub toolbar_hidden: Vec<String>,
     /// Full paths of bookmarked notes, so every vault has its own.
     pub bookmarks: Vec<String>,
@@ -129,6 +123,8 @@ pub struct Settings {
     pub order: Vec<String>,
     /// Text colors given to notes and folders in the explorer: (full path, #rrggbb).
     pub colors: Vec<(String, String)>,
+    /// Names shown for vaults instead of their folder's: (full path, name).
+    pub names: Vec<(String, String)>,
     /// Text colors of all other folders and notes; empty for the theme's.
     pub folder_color: String,
     pub note_color: String,
@@ -149,7 +145,6 @@ impl Default for Settings {
             width: 50.0,
             widths: Vec::new(),
             disabled: Vec::new(),
-            ribbon_hidden: Vec::new(),
             toolbar_hidden: Vec::new(),
             bookmarks: Vec::new(),
             icons: Vec::new(),
@@ -163,6 +158,7 @@ impl Default for Settings {
             logo_size: 100.0,
             order: Vec::new(),
             colors: Vec::new(),
+            names: Vec::new(),
             folder_color: String::new(),
             note_color: String::new(),
             random_skip: String::new(),
@@ -231,7 +227,6 @@ impl Settings {
                 "fixation" => s.fixation = num(v, 1.0, 5.0, 3.0) as u32,
                 "width" => s.width = num(v, 10.0, 100.0, 50.0),
                 "disabled" => s.disabled = list(v),
-                "ribbon_hidden" => s.ribbon_hidden = list(v),
                 "toolbar_hidden" => s.toolbar_hidden = list(v),
                 "bookmarks" => s.bookmarks = list(v),
                 "icons" => s.icons = list(v).iter().filter_map(|e| e.rsplit_once('~').and_then(|(e, c)| e.rsplit_once('~').map(|(p, i)| (p.into(), i.into(), c.into())))).collect(),
@@ -244,6 +239,7 @@ impl Settings {
                 "open_editing" => s.open_editing = v == "1",
                 "logo_size" => s.logo_size = num(v, 25.0, 400.0, 100.0),
                 "order" => s.order = list(v),
+                "names" => s.names = list(v).iter().filter_map(|e| e.rsplit_once('~').map(|(p, n)| (p.into(), n.into()))).collect(),
                 "colors" => s.colors = list(v).iter().filter_map(|e| e.rsplit_once('~').map(|(p, c)| (p.into(), c.into()))).collect(),
                 "folder_color" => s.folder_color = v.into(),
                 "note_color" => s.note_color = v.into(),
@@ -272,7 +268,6 @@ impl Settings {
             ("width", self.width.to_string()),
             ("widths", self.widths.iter().map(|(n, w)| format!("{n}~{w}")).collect::<Vec<_>>().join("|")),
             ("disabled", self.disabled.join("|")),
-            ("ribbon_hidden", self.ribbon_hidden.join("|")),
             ("toolbar_hidden", self.toolbar_hidden.join("|")),
             ("bookmarks", self.bookmarks.join("|")),
             ("icons", self.icons.iter().map(|(p, i, c)| format!("{p}~{i}~{c}")).collect::<Vec<_>>().join("|")),
@@ -285,6 +280,7 @@ impl Settings {
             ("open_editing", b(self.open_editing)),
             ("logo_size", self.logo_size.to_string()),
             ("order", self.order.join("|")),
+            ("names", self.names.iter().map(|(p, n)| format!("{p}~{n}")).collect::<Vec<_>>().join("|")),
             ("colors", self.colors.iter().map(|(p, c)| format!("{p}~{c}")).collect::<Vec<_>>().join("|")),
             ("folder_color", self.folder_color.clone()),
             ("note_color", self.note_color.clone()),
@@ -537,7 +533,7 @@ impl App {
         let s = &mut self.set;
         match *page {
             Page::General => {
-                row(ui, &format!("Version {}", env!("CARGO_PKG_VERSION")), "Vault Notes keeps everything on this computer.", |_| {});
+                row(ui, &format!("Version {}", env!("CARGO_PKG_VERSION")), "Vault Notes keeps your notes on this computer.", |_| {});
                 row(ui, "Vault folder", "Any folder of Markdown files works, including a vault made with the original app. These settings stay in this app's own folder.", |ui| {
                     let go = button(ui, "Open");
                     let r = ui.add(egui::TextEdit::singleline(&mut self.vault_input).background_color(p.panel).desired_width(190.0));
@@ -603,11 +599,7 @@ impl App {
                     blocks::color_field(ui, &mut s.note_color, p.text);
                 });
                 heading(ui, "Interface");
-                s.flags(ui, &[F::TabTitle, F::Ribbon]);
-                if s.is(F::Ribbon) {
-                    heading(ui, "Ribbon menu configuration");
-                    show_list(ui, &mut s.ribbon_hidden, &RIBBON.map(|r| (r, editor::find(r).unwrap().name)));
-                }
+                s.flags(ui, &[F::TabTitle]);
                 heading(ui, "Advanced");
                 // Ctrl+plus and Ctrl+minus change the zoom too, so `draw` is what saves it.
                 row(ui, "Zoom level", "Controls the overall zoom level of the app.", |ui| {
@@ -668,8 +660,7 @@ impl App {
             Page::Plugin(_) => {
                 s.flags(ui, &[F::Toolbar]);
                 heading(ui, "Toolbar commands");
-                let items: Vec<(&str, &str)> = editor::TOOLBAR.iter().map(|t| (t.id(), t.label())).collect();
-                show_list(ui, &mut s.toolbar_hidden, &items);
+                show_list(ui, &mut s.toolbar_hidden, editor::TOOLBAR);
             }
             Page::Random => {
                 s.flags(ui, &[F::RandomNewTab]);
@@ -735,7 +726,7 @@ mod tests {
     #[test]
     fn settings_survive_saving() {
         assert!(FLAGS.iter().enumerate().all(|(i, f)| f.0 as usize == i), "FLAGS is out of order");
-        let mut s = Settings { accent: [1, 2, 3], scheme: "system".into(), logo_size: 150.0, colors: vec![("C:\\v\\a~b".into(), "#00ff00".into())], note_color: "#0000ff".into(), order: vec!["C:\\v\\b".into(), "C:\\v\\a.md".into()], excluded: "A, B/C".into(), widths: vec![("N".into(), 67.0)], bookmarks: vec!["C:\\v\\a=b.md".into()], icons: vec![("C:\\v\\a~b.md".into(), "star".into(), "#ff0000".into()), ("C:\\v\\c".into(), "".into(), "".into())], ..Default::default() };
+        let mut s = Settings { accent: [1, 2, 3], scheme: "system".into(), logo_size: 150.0, colors: vec![("C:\\v\\a~b".into(), "#00ff00".into())], note_color: "#0000ff".into(), names: vec![("C:\\v~1".into(), "My vault".into())], order: vec!["C:\\v\\b".into(), "C:\\v\\a.md".into()], excluded: "A, B/C".into(), widths: vec![("N".into(), 67.0)], bookmarks: vec!["C:\\v\\a=b.md".into()], icons: vec![("C:\\v\\a~b.md".into(), "star".into(), "#ff0000".into()), ("C:\\v\\c".into(), "".into(), "".into())], ..Default::default() };
         s.flags = s.flags.map(|x| !x);
         s.hotkeys.push(("h1".into(), parse_keys("Ctrl+Alt+Shift+F5").unwrap()));
         assert_eq!(Settings::parse(&s.to_text()), s);

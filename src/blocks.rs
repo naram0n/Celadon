@@ -22,6 +22,16 @@ pub struct Look {
     pub md: Md,
 }
 
+/// What was done to a block.
+#[derive(Clone)]
+pub enum Edit {
+    /// Its new text.
+    Text(String),
+    /// Show its text, to type in.
+    Source,
+    Delete,
+}
+
 /// What a block remembers between frames.
 #[derive(Clone, Default)]
 pub struct State {
@@ -40,10 +50,12 @@ pub struct State {
     pub height: f32,
     pub focus: bool,
     pub pick: Option<warframe::Pick>,
+    /// The </> button or the trash can was pressed.
+    pub ask: Option<Edit>,
 }
 
-/// Draw a code block of the plugin. Returns its new text when it was changed.
-pub fn show(ui: &mut egui::Ui, lang: &str, body: &str, look: &Look, link: &mut Option<String>) -> Option<String> {
+/// Draw a code block of the plugin.
+pub fn show(ui: &mut egui::Ui, lang: &str, body: &str, look: &Look, link: &mut Option<String>) -> Option<Edit> {
     let kind = match lang {
         "sankeymatic" => "sankey",
         "radar-chart" => "radar",
@@ -59,7 +71,8 @@ pub fn show(ui: &mut egui::Ui, lang: &str, body: &str, look: &Look, link: &mut O
     let was_editing = st.editing;
     let p = pal();
     let avail = ui.available_width();
-    let w = if look.wide { avail * 0.65 } else { avail };
+    // A tenth smaller than the plugin draws them, as the owner asked.
+    let w = if look.wide { avail * 0.65 } else { avail } * 0.9;
     ui.add_space(6.0);
     let at = Rect::from_min_size(ui.cursor().min + Vec2::new((avail - w) / 2.0, 0.0), Vec2::new(w, f32::INFINITY));
     let build = kind == "warframe-build";
@@ -92,8 +105,22 @@ pub fn show(ui: &mut egui::Ui, lang: &str, body: &str, look: &Look, link: &mut O
     if let Some(n) = &new {
         st.body = Some(n.clone());
     }
+    let ask = st.ask.take();
+    if let Some(Edit::Delete) = ask {
+        // The next graph gets this one's id.
+        st = State::default();
+    }
     ui.data_mut(|d| d.insert_temp(look.id, st));
-    new
+    ask.or(new.map(Edit::Text))
+}
+
+/// The buttons in the corner of every graph: the trash can, and the one that shows the block's text.
+pub fn corner(ui: &mut egui::Ui, p: &Pal, size: f32, ask: &mut Option<Edit>) {
+    for (icon, label, edit) in [("trash", "Delete this graph", Edit::Delete), ("code", "Edit this block's text", Edit::Source)] {
+        if icons::button(ui, icon, label, size, p.muted, p.hover, false).clicked() {
+            *ask = Some(edit);
+        }
+    }
 }
 
 fn closes(lines: &[&str]) -> bool {
@@ -129,9 +156,11 @@ fn graph(ui: &mut egui::Ui, p: &Pal, kind: &str, st: &mut State, can: bool, look
     let fw = w / 0.925;
     let small = (fw * 0.0131).max(11.0);
     let button = Vec2::new((fw * 0.121).max(64.0), (fw * 0.0312).max(26.0));
-    let mut changed = titles(ui, p, &mut st.y, can, [(fw * 0.0394).max(16.0), small], ["Title", "Subtitle"], 2.0 * button.x + 40.0, |ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        ui.add_space(14.0); // room for the button that shows the block's text
+    let mut changed = titles(ui, p, &mut st.y, can, [(fw * 0.0394).max(16.0), small], ["Title", "Subtitle"], 2.0 * button.x + if look.edit { 2.0 * button.y + 40.0 } else { 28.0 }, |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if look.edit {
+            corner(ui, p, button.y, &mut st.ask);
+        }
         if tool(ui, p, "Notes", st.notes, button, small, true) {
             st.notes = !st.notes;
             st.focus = st.editing && st.notes;

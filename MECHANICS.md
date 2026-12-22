@@ -11,16 +11,15 @@ the owner (4K monitor at 150 % scaling; sizes below are in unscaled pixels).
 | Background / panels | `#1c1c1c` / `#282828` |
 | Accent | `#8a5cf5` |
 | Top row height | 40 |
-| Ribbon width, button pitch | 44, 38 |
-| Note header, toolbar row | 40, 36 (built as 38, 38) |
+| Note header, toolbar row | 40, 36 (built as 38, 82: a ribbon with two rows and group names) |
 | Tab width | 200 |
 | Explorer rows: folder / note | 33 / 41 with separator |
 | Note title / text | 26 bold / 16, line height 24 |
 | Line below the title | 2 thick, 16 under the title, 24 above the text |
 | Sidebar width | 490 of 2560 (built as 19 % of the window, 280 to 490) |
 
-Ribbon order: theme, command palette, random note, readable line length (vault `workspace.json`, `left-ribbon`, and the
-picture; templates and workspaces were removed at the owner's request).
+The original's ribbon on the left is gone at the owner's request: its buttons are in the toolbar above the note, and the
+random note is beside the explorer's arrange button.
 
 ## Mobile Explorer (`mobile-explorer/main.js`)
 
@@ -33,6 +32,7 @@ picture; templates and workspaces were removed at the owner's request).
 
 ## Obsidian Graphs (`obsidian-graphs/main.js`)
 
+- All graphs are drawn at 90 % of the plugin's size, with a trash can in the corner, at the owner's request.
 - Drawing area 1702.8 x 1290 units, scaled to the note width; labels 48 units, at least 10 px.
 - Pie (`pie.render`): centre y 620, radii 399 x 121, depth 158.8, first slice at 9 o'clock, clockwise, label gap 104.
   Percentages are rounded so they add up to 100 (`roundPercents`).
@@ -63,13 +63,15 @@ picture; templates and workspaces were removed at the owner's request).
 
 ## Other plugins
 
-- Bionic Reading: 1 letter bold in words of 1 to 3, 2 in words of 4, else a share rounded up: 0.2 + 0.1 x fixation strength (3 by default, so half).
+- Bionic Reading (off at first): 1 letter bold in words of 1 to 3, 2 in words of 4, else a share rounded up: 0.2 + 0.1 x fixation strength (3 by default, so half).
 - Custom Note Width: 50 % default; per-note widths are read from the vault.
-- Editing Toolbar: button list and order, font color `#c0504d`, background `#ff4d4f` (vault settings).
+- Typing in the reading view: the text box is laid out like the finished text (same marker, indent, spacing), so nothing moves on a click; `markdown::tests::typing_moves_nothing` measures it.
+- Editing Toolbar: laid out as a ribbon (Font, Paragraph, Symbols, Insert, View) instead of the vault's list; font color starts at `#c0504d`, highlighter at yellow (`==text==`).
 
 ## Estimated
 
 - Scrolling: 120 pixels per wheel step, adjustable in Settings. Scroll bar 9 wide.
 - Fades and jumps: 0.05 seconds (egui: 0.2 and up to 0.3), at the owner's request.
-- Thumbnails: a placeholder card instead of the video's picture.
+- Thumbnails: up to 640 wide; the video plays in a WebView2 window laid over its picture, cut off at the edge of the page and hidden while a menu or window is over it.
+- Tables: a column gets its full width if all fit, else a share of the room between its longest word and its full width; cells have 8 x 5 padding. `note::tests::tables_are_typed_in_cell_by_cell` checks that nothing moves while typing.
 - Light mode colors.

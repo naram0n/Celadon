@@ -495,9 +495,11 @@ pub fn show(ui: &mut egui::Ui, p: &Pal, st: &mut State, can: bool, look: &Look, 
     let bh = (fw * 0.027).max(24.0);
     let mut hide: Option<&str> = None;
     let hidden: Vec<String> = st.y.list("hidden").iter().filter_map(|h| h.text().map(String::from)).collect();
-    let mut changed = blocks::titles(ui, p, &mut st.y, can, [(fw * 0.033).max(16.0), (fw * 0.0165).max(11.0)], ["Build title", "Subtitle"], build_w + stats_w + bh + 48.0, |ui| {
+    let mut changed = blocks::titles(ui, p, &mut st.y, can, [(fw * 0.033).max(16.0), (fw * 0.0165).max(11.0)], ["Build title", "Subtitle"], build_w + stats_w + bh + if look.edit { 2.0 * bh + 34.0 } else { 26.0 }, |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.add_space(22.0); // room for the button that shows the block's text
+        if look.edit {
+            blocks::corner(ui, p, bh, &mut st.ask);
+        }
         let more = icons::button(ui, "more-horizontal", "Show or hide sections", bh, p.muted, p.hover, false);
         egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             for (key, name) in SECTIONS {

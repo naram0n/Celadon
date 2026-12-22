@@ -19,6 +19,10 @@ pub struct Live {
     click: Option<Vec2>,
     /// While the mouse is held after a drag: where the selection started (`usize::MAX` until `click` is placed).
     drag: Option<usize>,
+    /// How high on the screen the click was: that text stays there.
+    hold: Option<f32>,
+    /// `range` is a table cell, and whether it is in the header.
+    cell: Option<bool>,
 }
 
 /// Where the cursor goes when typing starts in a piece.
@@ -56,13 +60,27 @@ impl App {
         self.live.as_ref().map(|l| l.range.clone()).filter(|r| !self.editing && text.get(r.clone()).is_some()).unwrap_or(0..text.len())
     }
 
-    fn typed(&self, i: usize) -> &str {
-        &self.vault.notes[i].text[self.span(i)]
+    /// Whether a table cell is being typed in, and if it is in the header.
+    fn in_cell(&self) -> Option<bool> {
+        self.live.as_ref().filter(|_| !self.editing)?.cell
+    }
+
+    fn typed(&self, i: usize) -> String {
+        let raw = &self.vault.notes[i].text[self.span(i)];
+        if self.in_cell().is_some() { markdown::cell_text(raw) } else { raw.to_string() }
     }
 
     fn set_typed(&mut self, i: usize, new: &str) {
         let r = self.span(i);
-        self.vault.notes[i].text.replace_range(r.clone(), new);
+        let mut new = std::borrow::Cow::from(new);
+        if self.in_cell().is_some() {
+            new = markdown::cell_source(&new).into();
+            // A "\" right before the "|" that ends the cell would take that away.
+            if new.ends_with('\\') && self.vault.notes[i].text[r.end..].starts_with('|') {
+                new += " ";
+            }
+        }
+        self.vault.notes[i].text.replace_range(r.clone(), &new);
         if let Some(l) = &mut self.live {
             l.range = r.start..r.start + new.len();
         }
@@ -70,7 +88,7 @@ impl App {
     }
 
     #[cfg(test)]
-    pub fn piece(&self) -> &str {
+    pub fn piece(&self) -> String {
         self.typed(self.current.unwrap())
     }
 
@@ -82,7 +100,7 @@ impl App {
     }
 
     /// Start typing in one piece of the reading view.
-    fn begin(&mut self, ctx: &egui::Context, i: usize, range: Range<usize>, at: At) {
+    fn begin(&mut self, ctx: &egui::Context, i: usize, mut range: Range<usize>, mut at: At) {
         // Each piece only knows its own changes, so Ctrl+Z needs the note as it was when the piece was entered.
         let text = &self.vault.notes[i].text;
         self.block = None;
@@ -92,20 +110,111 @@ impl App {
                 self.undo.remove(0);
             }
         }
-        let len = text[range.clone()].chars().count();
+        // Tables are typed in one cell at a time, so they keep their look.
+        let mut cell = None;
+        if let Some((_, rows)) = self.table_at(i, range.start).filter(|_| !matches!(at, At::All)) {
+            let text = &self.vault.notes[i].text;
+            let pos = match at {
+                At::End => range.end,
+                At::Char(c) => range.start + char_byte(&text[range.clone()], c),
+                _ => range.start,
+            };
+            let all = || rows.iter().enumerate().flat_map(|(k, row)| row.iter().map(move |c| (k, c)));
+            if let Some((row, c)) = all().take_while(|(_, c)| c.start <= pos).last().or(all().next()) {
+                if let At::Char(n) = &mut at {
+                    *n = markdown::cell_text(&text[c.start..pos.clamp(c.start, c.end)]).chars().count();
+                }
+                (range, cell) = (c.clone(), Some(row == 0));
+            }
+        }
+        let text = &self.vault.notes[i].text;
+        let len = if cell.is_some() { markdown::cell_text(&text[range.clone()]) } else { text[range.clone()].to_string() }.chars().count();
         self.serial += 1;
         let (click, drag) = match at {
             At::Click(v) => (Some(v), None),
             At::Drag(v) => (Some(v), Some(usize::MAX)),
             _ => (None, None),
         };
-        self.live = Some(Live { range, serial: self.serial, click, drag });
+        self.live = Some(Live { range, serial: self.serial, click, drag, hold: click.and_then(|_| ctx.pointer_latest_pos()).map(|p| p.y), cell });
         let (a, b) = match at {
             At::Char(c) => (c, c),
             At::All => (0, len),
             _ => (len, len),
         };
         set_cursor(ctx, self.editor_id(i), a, b);
+    }
+
+    /// After Enter or pasting, go on typing in just the piece with the cursor, so the others get their finished look.
+    /// `was`: the typed text before that, for Ctrl+Z.
+    fn split_live(&mut self, ctx: &egui::Context, i: usize, was: &str) {
+        let Some(l) = self.live.as_ref().map(|l| l.range.clone()).filter(|_| !self.editing) else { return };
+        let Some((a, b)) = cursor(ctx, self.editor_id(i)) else { return };
+        if a != b || was == self.typed(i) || !self.typed(i).contains('\n') {
+            return;
+        }
+        let pos = l.start + char_byte(&self.typed(i), a);
+        let r = self.block_at(i, pos);
+        if r == l || r.start < l.start || r.end > l.end {
+            return;
+        }
+        let note = &self.vault.notes[i].text;
+        self.undo.push(format!("{}{was}{}", &note[..l.start], &note[l.end..]));
+        let c = note[r.start..pos].chars().count();
+        self.serial += 1;
+        self.live = Some(Live { range: r, serial: self.serial, click: None, drag: None, hold: None, cell: None });
+        self.slash = None;
+        set_cursor(ctx, self.editor_id(i), c, c);
+        ctx.request_discard("typing goes on in the next line");
+    }
+
+    /// The table at byte `pos`, and the cells of its rows.
+    fn table_at(&self, i: usize, pos: usize) -> Option<(Range<usize>, Vec<Vec<Range<usize>>>)> {
+        let t = self.block_at(i, pos);
+        let src = &self.vault.notes[i].text[t.clone()];
+        let rows = markdown::table_cells(src).into_iter().map(|r| r.into_iter().map(|c| c.start + t.start..c.end + t.start).collect()).collect();
+        src.trim_start().starts_with('|').then_some((t, rows))
+    }
+
+    /// The cell `down` rows and `right` cells from the one being typed in, or None outside the table. `grow`: below the last
+    /// row comes a new one.
+    fn step(&mut self, i: usize, down: isize, right: isize, grow: bool) -> Option<Range<usize>> {
+        let l = self.span(i);
+        let (t, rows) = self.table_at(i, l.start)?;
+        let cols = rows.iter().map(Vec::len).max()? as isize;
+        let (row, col) = rows.iter().enumerate().find_map(|(r, row)| Some((r, row.iter().position(|c| c.start <= l.start && l.end <= c.end)?)))?;
+        let at = (row as isize + down) * cols + col as isize + right;
+        if at < 0 {
+            return None;
+        }
+        let (row, col) = ((at / cols) as usize, (at % cols) as usize);
+        if row >= rows.len() {
+            if !grow {
+                return None;
+            }
+            self.undo.push(self.vault.notes[i].text.clone());
+            self.vault.notes[i].text.insert_str(t.end, &format!("\n|{}", "  |".repeat(cols as usize)));
+            self.touch(i);
+        }
+        self.cell_at(i, t.start, row, col)
+    }
+
+    /// A cell of the table that starts at byte `table`. A row that is too short gets the cells it lacks.
+    fn cell_at(&mut self, i: usize, table: usize, row: usize, col: usize) -> Option<Range<usize>> {
+        let (_, rows) = self.table_at(i, table)?;
+        let cells = rows.get(row)?;
+        if let Some(c) = cells.get(col) {
+            return Some(c.clone());
+        }
+        let text = &self.vault.notes[i].text;
+        let from = cells.last().map_or(table, |c| c.end);
+        let line = text[from..].split('\n').next()?.trim_end();
+        let open = !line.ends_with('|') || line.ends_with("\\|");
+        let more = format!("{}{}", if open { " |" } else { "" }, "  |".repeat(col + 1 - cells.len()));
+        let end = from + line.len();
+        self.undo.push(text.clone());
+        self.vault.notes[i].text.insert_str(end, &more);
+        self.touch(i);
+        self.table_at(i, table)?.1.get(row)?.get(col).cloned()
     }
 
     /// The piece of the reading view that holds byte `pos`.
@@ -116,6 +225,12 @@ impl App {
 
     /// Start typing at the end of the note.
     fn begin_last(&mut self, ctx: &egui::Context, i: usize) {
+        // Under a table, not in its last cell.
+        if self.table_at(i, self.vault.notes[i].text.len()).is_some() {
+            self.undo.push(self.vault.notes[i].text.clone());
+            self.vault.notes[i].text.push('\n');
+            self.touch(i);
+        }
         let text = &self.vault.notes[i].text;
         let r = if text.ends_with('\n') { text.len()..text.len() } else { self.block_at(i, text.len()) };
         self.begin(ctx, i, r, At::End);
@@ -132,13 +247,65 @@ impl App {
         }
         let eid = self.editor_id(i);
         let len = self.typed(i).chars().count();
-        let (a, b) = cursor(ctx, eid).unwrap_or((len, len));
-        let Some((text, na, nb)) = editor::apply(id, self.typed(i), a.min(len), b.min(len)) else { return };
+        let (mut a, mut b) = cursor(ctx, eid).map_or((len, len), |c| (c.0.min(len), c.1.min(len)));
+        if a == b && self.in_cell().is_none() && matches!(id, "sort" | "multilevel" | "multibullet") {
+            // These need more than one line: the whole list or paragraph the cursor is in.
+            let span = self.span(i);
+            let note = &self.vault.notes[i].text;
+            let r = editor::run_around(note, note[..span.start].chars().count() + a);
+            match &mut self.live {
+                Some(l) if !self.editing => {
+                    (a, b) = (0, note[r.clone()].chars().count());
+                    l.range = r;
+                }
+                _ => (a, b) = (note[..r.start].chars().count(), note[..r.end].chars().count()),
+            }
+        }
+        let typed = self.typed(i);
+        let Some((text, na, nb)) = editor::apply(id, &typed, a, b) else { return };
+        if self.in_cell().is_some() && text.matches('\n').count() > typed.matches('\n').count() {
+            self.status = "That doesn't fit in a table cell".into();
+            return;
+        }
+        let table = !self.editing && matches!(id, "table" | "list-table");
+        if table {
+            self.undo.push(self.vault.notes[i].text.clone());
+        }
         if editor::is_wrap(id) {
             self.brush = editor::find(id).map(|c| c.id);
         }
         self.set_typed(i, &text);
         set_cursor(ctx, eid, na, nb);
+        self.type_on = true;
+        // A new table is typed in cell by cell from the start.
+        let r = self.span(i);
+        let new = markdown::blocks(&self.vault.notes[i].text, true, self.set.is(F::Strict)).into_iter().rfind(|b| b.start >= r.start && b.end <= r.end && self.vault.notes[i].text[b.clone()].starts_with('|'));
+        if let Some(t) = new.filter(|_| table) {
+            self.begin(ctx, i, t, At::Char(0));
+        }
+    }
+
+    /// How the text at the cursor is formatted, for the toolbar.
+    pub fn look(&self, ctx: &egui::Context) -> editor::Look {
+        let Some(i) = self.current.filter(|_| self.editing || self.live.is_some()) else { return Default::default() };
+        let (a, b) = cursor(ctx, self.editor_id(i)).unwrap_or((0, 0));
+        editor::look(&self.typed(i), a, b)
+    }
+
+    /// Move the cursor to the end of its line. Returns whether that line is empty.
+    pub fn go_to_line_end(&mut self, ctx: &egui::Context) -> bool {
+        let Some(i) = self.current else { return true };
+        if !self.editing && self.live.is_none() {
+            self.begin_last(ctx, i);
+        }
+        let eid = self.editor_id(i);
+        let text = self.typed(i);
+        let at = char_byte(&text, cursor(ctx, eid).map_or(usize::MAX, |c| c.1));
+        let end = text[at..].find('\n').map_or(text.len(), |k| at + k);
+        let start = text[..end].rfind('\n').map_or(0, |k| k + 1);
+        let (empty, c) = (text[start..end].trim().is_empty(), text[..end].chars().count());
+        set_cursor(ctx, eid, c, c);
+        empty
     }
 
     // ------------------------------------------------------------ the page
@@ -236,14 +403,14 @@ impl App {
         let strict = self.set.is(F::Strict);
         let mut parts: Vec<(Range<usize>, bool)> = Vec::new();
         match &self.live {
-            Some(l) => {
+            Some(l) if l.cell.is_none() => {
                 parts.extend(markdown::blocks(&text[..l.range.start], true, strict).into_iter().map(|r| (r, false)));
                 parts.push((l.range.clone(), true));
                 let rest = &text[l.range.end..];
                 let from = l.range.end + if rest.starts_with("\r\n") { 2 } else { rest.starts_with('\n') as usize };
                 parts.extend(markdown::blocks(&text[from..], false, strict).into_iter().map(|r| (r.start + from..r.end + from, false)));
             }
-            None => parts.extend(markdown::blocks(&text, true, strict).into_iter().map(|r| (r, false))),
+            _ => parts.extend(markdown::blocks(&text, true, strict).into_iter().map(|r| (r, false))),
         }
         if text.is_empty() && self.live.is_none() {
             ui.label(RichText::new("This note is empty. Click here to write.").size(self.set.font_size).color(pal().faint));
@@ -254,16 +421,19 @@ impl App {
         let mut tick: Option<usize> = None;
         let mut begin: Option<(Range<usize>, At)> = None;
         let mut graph: Option<(Range<usize>, String)> = None;
+        let mut delete: Option<Range<usize>> = None;
+        if self.player.playing.as_ref().is_some_and(|(_, id)| !text.contains(id)) {
+            self.player.playing = None;
+        }
         let mut graphs_seen = 0;
         let mut command = None;
+        let mut short: Option<(usize, usize, usize)> = None;
+        let typed_cell = self.live.as_ref().filter(|l| l.cell.is_some()).map(|l| l.range.clone());
+        let mut cell_drawn = false;
         let (mut line, mut seen) = (0, 0);
         for (r, is_live) in parts {
             line += text[seen..r.start].matches('\n').count();
             seen = r.start;
-            if is_live {
-                command = self.editor(ui, i, line + 1);
-                continue;
-            }
             let src = &text[r.clone()];
             let lang = src.trim_start().strip_prefix("```").and_then(|t| t.lines().next()).unwrap_or("").trim().to_lowercase();
             opts.plugins = match lang.as_str() {
@@ -272,9 +442,9 @@ impl App {
                 _ => self.on("obsidian-graphs"),
             };
             let is_graph = opts.plugins && blocks::handles(&lang);
-            graphs_seen += is_graph as usize;
+            graphs_seen += (is_graph && !is_live) as usize;
             let front = r.start == 0 && src.starts_with("---") && src.contains('\n');
-            if front && self.set.properties == "hidden" {
+            if front && !is_live && self.set.properties == "hidden" {
                 continue;
             }
             // Pieces off the screen only take up the height they had when last drawn, which keeps long notes fast.
@@ -283,14 +453,26 @@ impl App {
             (src, w.to_bits(), opts.size.to_bits(), fixation.map(f32::to_bits), front, opts.icons, opts.plugins, &self.set.properties).hash(&mut h);
             let key = h.finish();
             let top = ui.cursor().top();
+            if is_live {
+                command = self.editor(ui, i, line + 1);
+                // Rounding to whole pixels can differ a little from the finished text, which would move all lines below.
+                let off = self.heights.get(&key).map_or(0.0, |h| top + h + ui.spacing().item_spacing.y - ui.cursor().top());
+                if off.abs() < 1.5 {
+                    ui.add_space(off);
+                }
+                continue;
+            }
             let clip = ui.clip_rect();
-            if let Some(&height) = self.heights.get(&key) {
+            let is_table = src.trim_start().starts_with('|');
+            let cell = typed_cell.clone().filter(|c| is_table && r.start <= c.start && c.end <= r.end);
+            if let Some(&height) = self.heights.get(&key).filter(|_| cell.is_none()) {
                 if top > clip.bottom() || top + height < clip.top() {
                     ui.allocate_space(Vec2::new(w, height));
                     continue;
                 }
             }
             let mut toggled = None;
+            let mut cells = Vec::new();
             let id = egui::Id::unique(("block", &self.vault.notes[i].name, r.start));
             let rect = ui
                 .scope_builder(egui::UiBuilder::new().scope_id(id), |ui| {
@@ -298,9 +480,27 @@ impl App {
                     if is_graph {
                         // Counted instead of named by its place, which moves when text above it changes.
                         let look = blocks::Look { id: egui::Id::unique(("graph", &self.vault.notes[i].name, graphs_seen)), wide: !self.set.is(F::Readable), edit: true, md: opts };
-                        if let Some(new) = blocks::show(ui, &lang, &blocks::split(src).1, &look, &mut link) {
+                        match blocks::show(ui, &lang, &blocks::split(src).1, &look, &mut link) {
+                            Some(blocks::Edit::Text(new)) => graph = Some((r.clone(), blocks::replace(src, &new))),
+                            Some(blocks::Edit::Source) => begin = Some((r.clone(), At::Char(0))),
+                            Some(blocks::Edit::Delete) => delete = Some(r.clone()),
+                            None => {}
+                        }
+                    } else if opts.plugins && lang == "palette" {
+                        if let Some(new) = graphs::palette(ui, &pal(), &blocks::split(src).1, true) {
                             graph = Some((r.clone(), blocks::replace(src, &new)));
                         }
+                    } else if lang == "vid" {
+                        graphs::video(ui, &pal(), &blocks::split(src).1, &self.vault.notes[i].name, &mut self.player);
+                    } else if is_table {
+                        let mut known = std::mem::take(&mut self.heights);
+                        let mut edit = |ui: &mut egui::Ui| {
+                            cell_drawn = true;
+                            command = self.editor(ui, i, 0);
+                        };
+                        let live = cell.map(|c| (c.start - r.start..c.end - r.start, &mut edit as &mut dyn FnMut(&mut egui::Ui)));
+                        cells = markdown::table(ui, src, &opts, &mut link, &mut known, live);
+                        self.heights = known;
                     } else if front {
                         properties(ui, src, opts.size, self.set.properties == "source");
                     } else if src.trim().is_empty() {
@@ -314,7 +514,7 @@ impl App {
                 })
                 .response
                 .rect;
-            if self.heights.len() > 20_000 {
+            if self.heights.len() > 100_000 {
                 self.heights.clear();
             }
             self.heights.insert(key, rect.height());
@@ -332,23 +532,44 @@ impl App {
             let drag_origin = ctx.input(|q| q.pointer.press_origin().filter(|_| ours && q.pointer.primary_down() && q.pointer.is_decidedly_dragging()));
             if let Some(o) = drag_origin.filter(|&o| !plugin_block && begin.is_none() && rect.contains(o) && clip.contains(o) && ctx.layer_id_at(o) == Some(ui.layer_id())) {
                 if self.live.as_ref().is_none_or(|l| l.drag.is_none()) {
-                    begin = Some((r.clone(), At::Drag(o - rect.min)));
+                    if !is_table {
+                        begin = Some((r.clone(), At::Drag(o - rect.min)));
+                    } else if let Some((c, v)) = self.cell_under(&ctx, i, r.start, &cells, o) {
+                        begin = c.map(|c| (c, At::Drag(v)));
+                    }
                 }
             }
             let Some(pos) = ctx.pointer_latest_pos().filter(|&q| rect.contains(q) && clip.contains(q) && ctx.layer_id_at(q) == Some(ui.layer_id())) else { continue };
-            // Plugin blocks have clicks of their own, so they get an edit button; anything else is edited by clicking it.
-            if plugin_block {
-                let b = Rect::from_min_size(rect.right_top() + Vec2::new(-34.0, 8.0), Vec2::splat(26.0));
-                let resp = ui.interact(b, id.with("edit"), egui::Sense::click());
-                ui.painter().rect_filled(b, 4.0, if resp.hovered() { pal().hover } else { pal().panel });
-                icons::paint(ui.painter(), b.shrink(5.0), "code", pal().muted);
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Edit this block"));
-                if resp.clicked() {
-                    begin = Some((r, At::Char(0)));
+            // Plugin blocks have clicks of their own, so they get an edit button (graphs have it in their frame); anything
+            // else is edited by clicking it.
+            if is_graph {
+            } else if plugin_block {
+                for (k, icon, label) in [(0.0, "trash", "Delete this block"), (1.0, "code", "Edit this block")] {
+                    let b = Rect::from_min_size(rect.right_top() + Vec2::new(-34.0 - 30.0 * k, 8.0), Vec2::splat(26.0));
+                    let resp = ui.interact(b, id.with(icon), egui::Sense::click());
+                    ui.painter().rect_filled(b, 4.0, if resp.hovered() { pal().hover } else { pal().panel });
+                    icons::paint(ui.painter(), b.shrink(5.0), icon, pal().muted);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+                    if resp.clicked() && icon == "trash" {
+                        delete = Some(r.clone());
+                    } else if resp.clicked() {
+                        begin = Some((r.clone(), At::Char(0)));
+                    }
                 }
             } else if ctx.input(|q| q.pointer.primary_clicked()) && ctx.output(|o| o.cursor_icon) != egui::CursorIcon::PointingHand {
-                begin = Some((r, At::Click(pos - rect.min)));
+                if !is_table {
+                    begin = Some((r, At::Click(pos - rect.min)));
+                } else if let Some((c, v)) = self.cell_under(&ctx, i, r.start, &cells, pos) {
+                    match c {
+                        Some(c) => begin = Some((c, At::Click(v))),
+                        None => short = cells.iter().find(|c| c.rect.contains(pos)).map(|c| (r.start, c.row, c.col)),
+                    }
+                }
             }
+        }
+        // The note was changed elsewhere and the cell is gone.
+        if typed_cell.is_some() && !cell_drawn {
+            self.live = None;
         }
         // The empty space under the text starts typing at the end.
         let rest = Vec2::new(ui.available_width(), (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(80.0));
@@ -361,6 +582,15 @@ impl App {
                 note.text = lines.join("\n");
                 self.touch(i);
             }
+        } else if let Some(r) = delete.filter(|_| self.vault.notes[i].text == text) {
+            self.undo.push(text.clone());
+            let nl = if text[r.end..].starts_with("\r\n") { 2 } else { text[r.end..].starts_with('\n') as usize };
+            self.vault.notes[i].text.replace_range(r.start..r.end + nl, "");
+            self.touch(i);
+            // Typing goes on where it was, so Ctrl+Z works right away.
+            let at = self.block_at(i, r.start.min(self.vault.notes[i].text.len()));
+            self.begin(&ctx, i, at, At::Char(0));
+            self.status = "Deleted. Ctrl+Z brings it back".into();
         } else if let Some((r, new)) = graph.filter(|_| self.vault.notes[i].text == text) {
             // One step back for Ctrl+Z per round of edits to a block.
             if self.block.replace(r.start) != Some(r.start) {
@@ -376,11 +606,25 @@ impl App {
             // (Ranges are stale if typing changed the note in this same frame.)
             if let Some((r, at)) = begin {
                 self.begin(&ctx, i, r, at);
+            } else if let Some((table, row, col)) = short {
+                if let Some(c) = self.cell_at(i, table, row, col) {
+                    self.begin(&ctx, i, c, At::End);
+                }
             } else if below {
                 self.begin_last(&ctx, i);
             }
         }
         command
+    }
+
+    /// The cell of the table at byte `table` that `pos` is in, unless it is over the text being typed in: its range (None if the
+    /// row is too short to have it) and where `pos` is from the start of its text.
+    fn cell_under(&self, ctx: &egui::Context, i: usize, table: usize, cells: &[markdown::Cell], pos: Pos2) -> Option<(Option<Range<usize>>, Vec2)> {
+        if self.in_cell().is_some() && ctx.read_response(self.editor_id(i)).is_some_and(|r| r.rect.contains(pos)) {
+            return None;
+        }
+        let c = cells.iter().find(|c| c.rect.contains(pos))?;
+        Some((self.table_at(i, table)?.1.get(c.row)?.get(c.col).cloned(), pos - c.text))
     }
 
     // ------------------------------------------------------------ typing
@@ -435,6 +679,28 @@ impl App {
         }
     }
 
+    /// Enter and Tab go through a table's cells; Shift+Enter starts a new line in one.
+    fn cell_keys(&mut self, ctx: &egui::Context, i: usize, eid: egui::Id) -> Option<(Range<usize>, At)> {
+        let pressed = |m, k| ctx.input_mut(|q| q.consume_key(m, k));
+        if pressed(Modifiers::SHIFT, Key::Enter) {
+            let (a, b) = cursor(ctx, eid)?;
+            let (text, a, b) = editor::apply("text:\n", &self.typed(i), a, b)?;
+            self.set_typed(i, &text);
+            set_cursor(ctx, eid, a, b);
+            return None;
+        }
+        let to = if pressed(Modifiers::SHIFT, Key::Tab) {
+            self.step(i, 0, -1, false)
+        } else if pressed(Modifiers::NONE, Key::Tab) {
+            self.step(i, 0, 1, true)
+        } else if pressed(Modifiers::NONE, Key::Enter) {
+            self.step(i, 1, 0, true)
+        } else {
+            None
+        };
+        to.map(|c| (c, At::End))
+    }
+
     /// Keys that act on the note around the piece being typed in. Returns where to type next.
     fn live_keys(&mut self, ctx: &egui::Context, i: usize, eid: egui::Id) -> Option<(Range<usize>, At)> {
         let r = self.span(i);
@@ -442,21 +708,41 @@ impl App {
         let (a, b) = cursor(ctx, eid)?;
         let len = text[r.clone()].chars().count();
         let pressed = |m, k| ctx.input_mut(|q| q.consume_key(m, k));
-        if pressed(Modifiers::COMMAND, Key::A) {
+        let cell = self.in_cell().is_some();
+        let inner = if cell { 0..r.len() } else { markdown::inner(&text[r.clone()]) };
+        let first = text[r.start..r.start + inner.start].chars().count();
+        // Backspace at the start of a heading, list item or quote makes it plain text.
+        if first > 0 && (a, b) == (first, first) && inner.end == r.len() && pressed(Modifiers::NONE, Key::Backspace) {
+            self.vault.notes[i].text.replace_range(r.start..r.start + inner.start, "");
+            self.touch(i);
+            return Some((r.start..r.end - inner.start, At::Char(0)));
+        }
+        if !cell && pressed(Modifiers::COMMAND, Key::A) {
             return Some((0..text.len(), At::All));
         }
-        if (a, b) == (0, 0) && r.start > 0 && pressed(Modifiers::NONE, Key::Backspace) {
+        if !cell && (a, b) == (0, 0) && r.start > 0 && pressed(Modifiers::NONE, Key::Backspace) {
             // Join with the piece before.
             let nl = if text[..r.start].ends_with("\r\n") { 2 } else { 1 };
             let cut = r.start - nl;
+            if let Some((t, _)) = self.table_at(i, cut) {
+                // Text can't join a table: only an empty line goes.
+                if r.is_empty() {
+                    self.vault.notes[i].text.replace_range(cut..r.start, "");
+                    self.touch(i);
+                }
+                return Some((t, At::End));
+            }
             let start = self.block_at(i, cut).start.min(cut);
             let at = text[start..cut].chars().count();
             self.vault.notes[i].text.replace_range(cut..r.start, "");
             self.touch(i);
             return Some((start..r.end - nl, At::Char(at)));
         }
-        if a == len && b == len && r.end < text.len() && pressed(Modifiers::NONE, Key::Delete) {
+        if !cell && a == len && b == len && r.end < text.len() && pressed(Modifiers::NONE, Key::Delete) {
             let nl = if text[r.end..].starts_with("\r\n") { 2 } else { 1 };
+            if !r.is_empty() && self.table_at(i, r.end + nl).is_some() {
+                return None;
+            }
             let end = self.block_at(i, r.end + nl).end.max(r.end + nl);
             self.vault.notes[i].text.replace_range(r.end..r.end + nl, "");
             self.touch(i);
@@ -465,7 +751,7 @@ impl App {
         // Undo past the start of this piece: back to the note as it was before.
         if ctx.input(|q| q.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Z, pressed: true, modifiers: m, .. } if m.command && !m.shift))) {
             let st = TextEditState::load(ctx, eid)?;
-            let now = (st.cursor.char_range()?, text[r].to_string());
+            let now = (st.cursor.char_range()?, self.typed(i));
             if !st.undoer().has_undo(&now) {
                 let text = text.clone();
                 while let Some(old) = self.undo.pop() {
@@ -490,7 +776,10 @@ impl App {
     fn editor(&mut self, ui: &mut egui::Ui, i: usize, first: usize) -> Option<usize> {
         let ctx = ui.ctx().clone();
         let eid = self.editor_id(i);
+        let cell = self.in_cell();
         let focused = ctx.memory(|m| m.has_focus(eid));
+        let was = if self.editing { String::new() } else { self.typed(i).to_string() };
+        let origin = ui.cursor().min;
         // "/" menu keys go to the menu, not the text.
         let mut pick: Option<usize> = None;
         let mut go = None;
@@ -512,11 +801,18 @@ impl App {
                 ctx.memory_mut(|m| m.request_focus(eid)); // egui takes the keyboard away on Escape
             }
         } else if focused {
+            if cell.is_some() {
+                go = self.cell_keys(&ctx, i, eid);
+            }
             self.typing_aids(&ctx, i, eid);
-            if !self.editing {
+            if cell.is_none() {
+                self.split_live(&ctx, i, &was);
+            }
+            let eid = self.editor_id(i);
+            if !self.editing && go.is_none() {
                 go = self.live_keys(&ctx, i, eid);
             }
-        } else if !self.editing && ctx.memory(|m| m.focused().is_none()) && self.palette.is_none() && self.settings.is_none() && self.confirm_delete.is_none() && self.ask.is_none() {
+        } else if !self.editing && ctx.memory(|m| m.focused().is_none()) && self.palette.is_none() && self.board.is_none() && self.picker.is_none() && self.settings.is_none() && self.confirm_delete.is_none() && self.ask.is_none() {
             // (egui has already taken the keyboard away.)
             leave = ctx.input_mut(|q| q.consume_key(Modifiers::NONE, Key::Escape));
         }
@@ -531,33 +827,87 @@ impl App {
             ctx.request_repaint();
         }
         let eid = self.editor_id(i);
+        // The cursor stays between the marks at the ends of the line, which are drawn beside the text.
+        let cell = self.in_cell();
+        let edge = if self.editing || cell.is_some() { 0..usize::MAX } else {
+            let t = self.typed(i);
+            let r = markdown::inner(&t);
+            t[..r.start].chars().count()..t[..r.end].chars().count()
+        };
+        if let Some((a, b)) = cursor(&ctx, eid).filter(|c| focused && (c.0 < edge.start || c.1 > edge.end)) {
+            set_cursor(&ctx, eid, a.clamp(edge.start, edge.end), b.clamp(edge.start, edge.end));
+        }
         let before = cursor(&ctx, eid);
         let selected = TextEditState::load(&ctx, eid).and_then(|s| s.cursor.char_range()).filter(|r| r.primary != r.secondary);
         let mut text = self.typed(i).to_string();
         // Reading view keeps the text formatted while typing (Live Preview). Until a click is placed, no marks show, so the
         // click lands where it was on the formatted text.
         let sel = before.filter(|_| self.live.as_ref().is_none_or(|l| l.click.is_none()));
-        let size = self.set.font_size;
-        let bionic = self.set.is(F::Bionic).then_some(0.2 + 0.1 * self.set.fixation as f32);
+        let size = self.set.font_size - if cell.is_some() { 1.0 } else { 0.0 };
+        let bionic = self.set.is(F::Bionic).then_some(0.2 + 0.1 * self.set.fixation as f32).filter(|_| cell != Some(true));
+        // One aligned line stays where it is while typing.
+        let (align, justify) = if self.editing || cell.is_some() || text.contains('\n') { (egui::Align::Min, false) } else { let a = markdown::align_of(text.trim_start()); (a.1, a.2) };
         let mut live_preview = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-            let mut job = markdown::live_job(buf.as_str(), size, sel, bionic);
+            let mut job = markdown::live_job(buf.as_str(), size, sel, bionic, cell);
             job.wrap.max_width = wrap;
-            ui.fonts_mut(|f| f.layout_job(job))
+            job.halign = align;
+            job.justify = justify;
+            let mut galley = ui.fonts_mut(|f| f.layout_job(job));
+            // egui only shows the selection while typing goes to the text, not while a menu is open.
+            if let Some(s) = selected.filter(|_| !focused) {
+                egui::text_selection::visuals::paint_text_selection(&mut galley, ui.visuals(), &s, None);
+            }
+            galley
         };
         let mut edit = egui::TextEdit::multiline(&mut text).id(eid).font(FontId::proportional(size)).frame(egui::Frame::NONE).margin(egui::Margin::ZERO);
         if !self.editing {
-            edit = edit.layouter(&mut live_preview);
+            edit = edit.layouter(&mut live_preview).align(egui::Align2([align, egui::Align::Min]));
         }
-        let mut out = edit.desired_width(f32::INFINITY).desired_rows(if self.editing { 24 } else { 1 }).lock_focus(true).show(ui);
+        let edit = edit.desired_width(f32::INFINITY).desired_rows(if self.editing { 24 } else { 1 }).lock_focus(true);
+        let mut ticked = false;
+        let mut out = if self.editing || cell.is_some() { edit.show(ui) } else { markdown::framed(ui, &was, size, &mut ticked, |ui| edit.show(ui)) };
         if out.response.changed() {
             self.set_typed(i, &text);
+            // (egui has stored the new cursor already.)
+            if cell.is_none() {
+                self.split_live(&ctx, i, &was);
+            }
+            if self.editor_id(i) != eid {
+                return None;
+            }
+        }
+        if ticked {
+            let new = if text.contains("- [ ] ") { text.replacen("- [ ] ", "- [x] ", 1) } else { text.replacen("- [x] ", "- [ ] ", 1).replacen("- [X] ", "- [ ] ", 1) };
+            self.set_typed(i, &new);
+        }
+        // egui forgets the selection when the keyboard goes elsewhere, but the toolbar's menus are meant for it.
+        if selected.is_some() && !ctx.memory(|m| m.has_focus(eid)) {
+            out.state.cursor.set_char_range(selected);
+            out.state.clone().store(&ctx, eid);
+        }
+        // After a toolbar button typing goes on here. (Not sooner: a click outside the text just took the keyboard away.)
+        if std::mem::take(&mut self.type_on) {
+            ctx.memory_mut(|m| m.request_focus(eid));
+            ctx.request_repaint();
         }
         // The marks follow the cursor: draw again when it moved.
         if !self.editing && out.cursor_range.map(|r| (r.primary.index.0.min(r.secondary.index.0), r.primary.index.0.max(r.secondary.index.0))) != before {
             ctx.request_repaint();
         }
         if let Some(v) = self.live.as_mut().and_then(|l| l.click.take()) {
-            let c = out.galley.cursor_from_pos(v);
+            let mut c = out.galley.cursor_from_pos(origin + v - out.galley_pos);
+            let at = char_byte(&text, c.index.0);
+            let at = if cell.is_some() { at } else { markdown::past_quote(&text, at) };
+            c.index = text[..at].chars().count().into();
+            // What was clicked stays under the mouse, also when the piece typed in before got higher or lower.
+            if let Some(y) = self.live.as_mut().and_then(|l| l.hold.take()) {
+                let row = out.galley.pos_from_cursor(c).translate(out.galley_pos.to_vec2());
+                let off = (y - row.bottom()).max(0.0) + (y - row.top()).min(0.0);
+                if off.abs() > 1.0 {
+                    ui.scroll_with_delta_animation(Vec2::new(0.0, off), egui::style::ScrollAnimation::none());
+                    ctx.request_discard("the clicked text moved");
+                }
+            }
             set_cursor(&ctx, eid, c.index.0, c.index.0);
             if let Some(l) = self.live.as_mut().filter(|l| l.drag == Some(usize::MAX)) {
                 l.drag = Some(c.index.0);
@@ -567,7 +917,7 @@ impl App {
         if !self.editing {
             self.drag_select(&ctx, i, eid, &out);
         }
-        if self.set.is(F::Numbers) {
+        if self.set.is(F::Numbers) && cell.is_none() {
             let mut n = first;
             let mut fresh = true;
             for row in &out.galley.rows {
@@ -607,12 +957,24 @@ impl App {
         }
         // Arrow keys at the edge of the piece go on to the next one.
         if let (false, true, None, Some((a, b))) = (self.editing, focused, &self.slash, before.filter(|c| c.0 == c.1)) {
-            let r = self.span(i);
+            let mut r = self.span(i);
             let row = out.galley.layout_from_cursor(CCursor::new(a)).row;
-            let last = b == text.chars().count();
+            let last = b >= text.chars().count().min(edge.end);
             let [up, down, left, right] = ctx.input(|q| [Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight].map(|k| q.modifiers.is_none() && q.key_pressed(k)));
+            if cell.is_some() {
+                let (above, below) = (up && row == 0, down && row + 1 == out.galley.rows.len());
+                let (before, after) = (left && a == 0, right && last);
+                if above || below || before || after {
+                    if let Some(c) = self.step(i, below as isize - above as isize, after as isize - before as isize, false) {
+                        self.begin(&ctx, i, c, if before || above { At::End } else { At::Char(0) });
+                        return None;
+                    }
+                    // Out of the table.
+                    r = self.block_at(i, r.start);
+                }
+            }
             let note = &self.vault.notes[i].text;
-            if r.start > 0 && ((up && row == 0) || (left && a == 0)) {
+            if r.start > 0 && ((up && row == 0) || (left && a <= edge.start)) {
                 let end = r.start - if note[..r.start].ends_with("\r\n") { 2 } else { 1 };
                 let prev = self.block_at(i, end);
                 self.begin(&ctx, i, prev, At::End);
@@ -644,6 +1006,9 @@ impl App {
         let (Some(anchor), Some(p)) = (l.drag.filter(|&a| a != usize::MAX), p) else { return };
         let c = out.galley.cursor_from_pos(p - out.galley_pos).index.0;
         set_cursor(ctx, eid, anchor, c);
+        if l.cell.is_some() {
+            return;
+        }
         let r = l.range.clone();
         let text = &self.vault.notes[i].text;
         let rect = out.response.response.rect;
@@ -743,4 +1108,256 @@ fn properties(ui: &mut egui::Ui, src: &str, size: f32, source: bool) {
         });
     }
     ui.add_space(8.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The toolbar's buttons and windows change the text at the cursor, also while clicking and drawing elsewhere.
+    #[test]
+    fn toolbar_windows_write_at_the_cursor() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        let mut app = App::new(Some(PathBuf::from("unused.png")));
+        app.left_open = false;
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 860.0)));
+            ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| app.draw(ui)).textures_delta.clear();
+        };
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let click = |app: &mut App, pos: Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+            frame(app, vec![button(pos, true)]);
+            frame(app, vec![button(pos, false)]);
+            frame(app, vec![]);
+        };
+        let i = app.vault.create("Toolbar", "one\nhello world\nend").unwrap();
+        app.select(Some(i), false);
+        frame(&mut app, vec![]);
+        let write = |app: &mut App| {
+            // The cursor at the end of "hello".
+            app.live.as_mut().unwrap().range = 4..15;
+            frame(app, vec![]);
+            set_cursor(&ctx, app.editor_id(i), 5, 5);
+            frame(app, vec![]);
+        };
+        app.begin_last(&ctx, i);
+        write(&mut app);
+        // Bold, on the ribbon itself: the whole word around the cursor.
+        set_cursor(&ctx, app.editor_id(i), 3, 3);
+        frame(&mut app, vec![]);
+        click(&mut app, Pos2::new(23.0, 125.0));
+        assert_eq!(app.vault.notes[i].text, "one\n**hello** world\nend");
+        click(&mut app, Pos2::new(23.0, 125.0));
+        assert_eq!(app.vault.notes[i].text, "one\nhello world\nend");
+        set_cursor(&ctx, app.editor_id(i), 5, 5);
+        // The arrow folds the ribbon, the note moves up, and typing goes on.
+        for (y, folded) in [(149.0, true), (89.0, false)] {
+            click(&mut app, Pos2::new(1423.0, y));
+            assert_eq!(app.folded, folded);
+            assert!(ctx.memory(|m| m.has_focus(app.editor_id(i))));
+        }
+        app.folded = true;
+        app.select(Some(i), false);
+        assert!(!app.folded, "an opened note shows the ribbon");
+        app.begin_last(&ctx, i);
+        write(&mut app);
+        // Two symbols, one after the other.
+        app.run(&ctx, "app:symbols");
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let w = ctx.memory(|m| m.area_rect(egui::Id::unique("picker"))).unwrap();
+        // The second row: 13 to a row, so "." first.
+        for _ in 0..2 {
+            click(&mut app, w.min + Vec2::new(26.0, 134.0));
+        }
+        let text = app.vault.notes[i].text.clone();
+        assert!(text.starts_with("one\nhello") && text.ends_with(" world\nend") && text.len() == "one\nhello world\nend".len() + 2, "{text}");
+        app.picker = None;
+        // An equation: drawing on the paper must not lose the place in the note.
+        app.run(&ctx, "app:equation");
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let paper = Pos2::new(700.0, 300.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(paper)]);
+        frame(&mut app, vec![button(paper, true)]);
+        for k in 1..6 {
+            frame(&mut app, vec![egui::Event::PointerMoved(paper + Vec2::splat(6.0 * k as f32))]);
+        }
+        frame(&mut app, vec![button(paper + Vec2::splat(30.0), false)]);
+        assert_eq!(app.board.as_ref().unwrap().drawn(), [6]);
+        frame(&mut app, vec![]);
+        app.insert_equation(&ctx, "x^2", false);
+        let (a, b) = text.split_once(" world").unwrap();
+        assert_eq!(app.vault.notes[i].text, format!("{a}$x^2$ world{b}"));
+        // On a line of its own: below the line, which stays whole.
+        app.vault.notes[i].text = "one\nhello world\nend".into();
+        app.begin_last(&ctx, i);
+        write(&mut app);
+        app.insert_equation(&ctx, "y", true);
+        assert_eq!(app.vault.notes[i].text, "one\nhello world\n$$\ny\n$$\nend");
+        // Fonts and sizes from their menus, for the selected word.
+        for (x, dy, mark) in [(190.0, 80.0, "font-size:"), (76.0, 100.0, "font-family:")] {
+            app.vault.notes[i].text = "one two three".into();
+            app.live = None;
+            app.begin_last(&ctx, i);
+            frame(&mut app, vec![]);
+            set_cursor(&ctx, app.editor_id(i), 4, 7);
+            frame(&mut app, vec![]);
+            click(&mut app, Pos2::new(x, 97.0));
+            assert!(egui::Popup::is_any_open(&ctx), "{mark} menu stays closed");
+            frame(&mut app, vec![]);
+            click(&mut app, Pos2::new(x, 97.0 + dy));
+            let text = &app.vault.notes[i].text;
+            assert!(text.starts_with(&format!("one <span style=\"{mark}")) && text.ends_with(">two</span> three"), "{text}");
+            // The word stays selected, and typing goes on there.
+            frame(&mut app, vec![egui::Event::Text("X".into())]);
+            let text = &app.vault.notes[i].text;
+            assert!(text.ends_with(">X</span> three"), "{text}");
+        }
+        // Every spot of the ribbon can be clicked, and its menus open.
+        app.live = None;
+        let mut menus = 0;
+        for y in [96.0, 125.0] {
+            for x in (6..1180).step_by(12) {
+                click(&mut app, Pos2::new(x as f32, y));
+                menus += egui::Popup::is_any_open(&ctx) as usize;
+                egui::Popup::close_all(&ctx);
+                (app.editing, app.picker, app.palette) = (false, None, None);
+                app.live = None;
+            }
+        }
+        assert!(menus >= 12, "only {menus} menus opened");
+        app.board = None;
+        // Sorting from one cursor takes the whole list.
+        app.vault.notes[i].text = "b\na\n\nz".into();
+        app.begin_last(&ctx, i);
+        app.live.as_mut().unwrap().range = 0..1;
+        frame(&mut app, vec![]);
+        app.edit(&ctx, "sort");
+        assert_eq!(app.vault.notes[i].text, "a\nb\n\nz");
+    }
+
+    /// A table keeps its look and place while its cells are typed in, whole words fit in its columns and no rows overlap.
+    #[test]
+    fn tables_are_typed_in_cell_by_cell() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        let mut app = App::new(Some(PathBuf::from("unused.png")));
+        app.left_open = false;
+        let shapes = std::cell::RefCell::new(Vec::new());
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 900.0)));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            *shapes.borrow_mut() = out.shapes;
+        };
+        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let click = |app: &mut App, pos: Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+            }
+            frame(app, vec![]);
+        };
+        // Where the words of the page are drawn.
+        let words = || {
+            let mut all: Vec<(String, Rect)> = Vec::new();
+            for s in shapes.borrow().iter() {
+                if let egui::Shape::Text(t) = &s.shape {
+                    for r in t.galley.rows.iter().filter(|r| r.visuals.mesh_bounds.is_positive()) {
+                        all.push((r.text().trim().to_string(), r.visuals.mesh_bounds.translate(t.pos.to_vec2() + r.pos.to_vec2())));
+                    }
+                }
+            }
+            all
+        };
+        let at = |word: &str| words().into_iter().find(|w| w.0 == word).unwrap_or_else(|| panic!("no {word}")).1;
+        let src = "| Name | Phy/Spec/Status | **Damage** | Accuracy | PP | Description |\n| --- | --- | --- | --- | --- | --- |\n\
+            | [Aqua Ring](https://pokemondb.net/move/aqua-ring) | Status | **-** | - | 20 | Restores a little HP each turn |\n\
+            | [Bouncy Bubble](https://pokemondb.net/move/bouncy-bubble) | Special | **90** | 100 | 15 | User recovers half the HP inflicted on opponent, and here are more words so it must wrap |\n\
+            | [Brine](https://pokemondb.net/move/brine) | a<br>b | `x \\| y` | 100 |  | end |\n| short |";
+        let i = app.vault.create("Moves", &format!("{src}\n\nafter")).unwrap();
+        app.select(Some(i), false);
+        app.live = None;
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        for (w, _) in words() {
+            assert!(!["Accurac", "Damag", "Descript"].contains(&w.as_str()));
+        }
+        let all = words();
+        for (k, a) in all.iter().enumerate() {
+            for b in all[k + 1..].iter().filter(|b| b.1.top() > 200.0 && a.1.top() > 200.0) {
+                let both = a.1.intersect(b.1);
+                assert!(both.width() < 1.0 || both.height() < 1.0, "{a:?} is over {b:?}");
+            }
+        }
+        // Each cell can be typed in, and nothing else moves.
+        let below = at("after");
+        let head = at("Accuracy");
+        let t = app.table_at(i, 0).unwrap();
+        for (r, row) in t.1.iter().enumerate() {
+            for c in row {
+                app.live = None;
+                app.begin(&ctx, i, c.clone(), At::End);
+                frame(&mut app, vec![]);
+                frame(&mut app, vec![]);
+                assert_eq!(app.live.as_ref().map(|l| (l.range.clone(), l.cell)), Some((c.clone(), Some(r == 0))));
+                assert!((at("after").min - below.min).length() < 1.0 && (at("Accuracy").min - head.min).length() < 1.0, "{} moves the table: {below:?} {:?} {head:?} {:?}", app.piece(), at("after"), at("Accuracy"));
+            }
+        }
+        assert_eq!(app.vault.notes[i].text, format!("{src}\n\nafter"));
+        // A click goes into the cell under it. "|" and new lines stay in the cell.
+        app.live = None;
+        frame(&mut app, vec![]);
+        click(&mut app, at("Special").right_center() + Vec2::new(-1.0, 0.0));
+        assert_eq!(app.piece(), "Special");
+        frame(&mut app, vec![egui::Event::Text("|x".into())]);
+        frame(&mut app, vec![key(Key::Enter, Modifiers::SHIFT)]);
+        frame(&mut app, vec![egui::Event::Text("y".into())]);
+        assert!(app.vault.notes[i].text.contains("bubble) | Special\\|x<br>y | **90** |"), "{}", app.vault.notes[i].text);
+        // Blocks don't fit in a cell; bold does.
+        app.edit(&ctx, "ins:vid");
+        assert_eq!(app.piece(), "Special|x\ny");
+        // Tab goes right, Enter down, and both make a new row at the end. A short row gets the cells it lacks.
+        frame(&mut app, vec![key(Key::Tab, Modifiers::NONE)]);
+        assert_eq!(app.piece(), "**90**");
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![key(Key::Tab, Modifiers::SHIFT)]);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(app.piece(), "a\nb");
+        frame(&mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        frame(&mut app, vec![egui::Event::Text("new".into())]);
+        assert!(app.vault.notes[i].text.contains("\n| short | new |\n\nafter"), "{}", app.vault.notes[i].text);
+        frame(&mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        frame(&mut app, vec![egui::Event::Text("row".into())]);
+        assert!(app.vault.notes[i].text.contains("| new |\n|  | row |  |  |  |  |\n\nafter"), "{}", app.vault.notes[i].text);
+        // Ctrl+Z, also past the start of this cell.
+        for _ in 0..12 {
+            frame(&mut app, vec![key(Key::Z, Modifiers::COMMAND)]);
+            frame(&mut app, vec![]);
+        }
+        assert_eq!(app.vault.notes[i].text, format!("{src}\n\nafter"));
+        // Text under a table doesn't fall into it.
+        app.vault.notes[i].text = "| a |\n| --- |\n| b |\n\nx".into();
+        app.live = None;
+        app.begin(&ctx, i, 20..20, At::End);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![key(Key::Backspace, Modifiers::NONE)]);
+        assert_eq!((app.vault.notes[i].text.as_str(), app.piece().as_str()), ("| a |\n| --- |\n| b |\nx", "b"));
+        app.vault.notes[i].text = "| a |".into();
+        app.live = None;
+        app.begin_last(&ctx, i);
+        assert_eq!((app.vault.notes[i].text.as_str(), app.piece().as_str()), ("| a |\n", ""));
+        // A new table starts in its first cell, and its empty row is there.
+        app.edit(&ctx, "table");
+        frame(&mut app, vec![]);
+        assert_eq!((app.piece().as_str(), app.table_at(i, app.live.as_ref().unwrap().range.start).unwrap().1.len()), ("Column 1", 2));
+        app.vault.notes[i].text = "|a\\|b||\n|-|-|\n| - | c".into();
+        let cells: Vec<Vec<&str>> = markdown::table_cells(&app.vault.notes[i].text).into_iter().map(|r| r.into_iter().map(|c| &app.vault.notes[i].text[c]).collect()).collect();
+        assert_eq!(cells, [vec!["a\\|b", ""], vec!["-", "c"]]);
+    }
 }

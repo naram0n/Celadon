@@ -2,8 +2,10 @@
 //! icon shortcodes (Icon Shortcodes) and Bionic Reading.
 
 use crate::pictures::{self, Pic, Source};
-use crate::{accent, blocks, bold, graphs, icons, line, pal};
-use eframe::egui::{self, Color32, FontFamily, Rect, RichText, Stroke, Vec2};
+use crate::{accent, blocks, bold, graphs, icons, line, math, pal, typeface};
+use eframe::egui::{self, Color32, FontFamily, Pos2, Rect, RichText, Stroke, Vec2};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 #[derive(Clone, Copy)]
@@ -20,9 +22,10 @@ fn heading(t: &str) -> Option<(usize, &str)> {
     (1..=6).contains(&level).then(|| t[level..].strip_prefix(' ')).flatten().map(|r| (level, r))
 }
 
+/// "12. text" or "12) text": the number with its sign, and the text.
 fn numbered(t: &str) -> Option<(&str, &str)> {
-    let (num, rest) = t.split_once(". ")?;
-    (!num.is_empty() && num.chars().all(|c| c.is_ascii_digit())).then_some((num, rest))
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") "))).then(|| (&t[..=digits], &t[digits + 2..]))
 }
 
 /// Split a note into the pieces the reading view draws one by one (byte ranges without the final line break): properties, a
@@ -37,7 +40,7 @@ pub fn blocks(text: &str, front: bool, strict: bool) -> Vec<Range<usize>> {
     }
     let line = |k: usize| text[lines[k].clone()].trim_start();
     let plain = |t: &str| {
-        let marked = ["```", "|", ">", "- ", "* ", "+ ", "<center>", "<p "].iter().any(|m| t.starts_with(m));
+        let marked = ["```", "$$", "|", ">", "- ", "* ", "+ ", "<center>", "<p "].iter().any(|m| t.starts_with(m));
         !(t.is_empty() || marked || heading(t).is_some() || numbered(t).is_some() || matches!(t, "---" | "***" | "___"))
     };
     let mut out = Vec::new();
@@ -47,6 +50,8 @@ pub fn blocks(text: &str, front: bool, strict: bool) -> Vec<Range<usize>> {
         let run = |same: &dyn Fn(&str) -> bool| (k + 1..lines.len()).take_while(|&j| same(line(j))).last().unwrap_or(k);
         let end = if t.starts_with("```") {
             (k + 1..lines.len()).find(|&j| line(j).starts_with("```")).unwrap_or(lines.len() - 1)
+        } else if t.starts_with("$$") && !(t.trim_end().len() > 3 && t.trim_end().ends_with("$$")) {
+            (k + 1..lines.len()).find(|&j| line(j).trim_end().ends_with("$$")).unwrap_or(k)
         } else if front && k == 0 && t.trim_end() == "---" {
             (1..lines.len()).find(|&j| line(j).trim_end() == "---").unwrap_or(0)
         } else if t.starts_with('|') {
@@ -73,7 +78,7 @@ pub fn render(ui: &mut egui::Ui, text: &str, o: &Md, clicked: &mut Option<String
     while k < lines.len() {
         let raw = lines[k];
         let t = raw.trim_start();
-        let indent = raw[..raw.len() - t.len()].chars().map(|c| if c == '\t' { 16.0 } else { 4.0 }).sum::<f32>();
+        let indent = indent_of(raw);
         // Fenced code: plugin blocks draw themselves, others show as code.
         if let Some(lang) = t.strip_prefix("```") {
             let lang = lang.trim().to_lowercase();
@@ -90,9 +95,7 @@ pub fn render(ui: &mut egui::Ui, text: &str, o: &Md, clicked: &mut Option<String
                 let look = blocks::Look { id: ui.scope_id().with(("graph", k)), wide: false, edit: false, md: *o };
                 blocks::show(ui, &lang, src.trim_end(), &look, clicked);
             } else if o.plugins && lang == "palette" {
-                graphs::palette(ui, &p, &src);
-            } else if o.plugins && lang == "vid" {
-                graphs::video(ui, &p, &src);
+                graphs::palette(ui, &p, &src, false);
             } else {
                 egui::Frame::new().fill(p.panel).inner_margin(10.0).corner_radius(4.0).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -101,27 +104,27 @@ pub fn render(ui: &mut egui::Ui, text: &str, o: &Md, clicked: &mut Option<String
             }
             continue;
         }
+        // An equation on lines of its own.
+        if let Some(first) = t.strip_prefix("$$") {
+            let mut src = first.trim_end().to_string();
+            while !src.ends_with("$$") && k + 1 < lines.len() {
+                k += 1;
+                src.push('\n');
+                src.push_str(lines[k].trim_end());
+            }
+            k += 1;
+            ui.add_space(4.0);
+            ui.vertical_centered(|ui| math::show(ui, src.trim_end_matches("$$").trim(), body * 1.15, true));
+            ui.add_space(4.0);
+            continue;
+        }
         // Tables
         if t.starts_with('|') {
-            let mut rows: Vec<Vec<String>> = Vec::new();
+            let from = k;
             while k < lines.len() && lines[k].trim_start().starts_with('|') {
-                let l = lines[k].trim();
-                if !l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) {
-                    rows.push(l.trim_matches('|').split('|').map(|c| c.trim().to_string()).collect());
-                }
                 k += 1;
             }
-            let n = rows.iter().map(|r| r.len()).max().unwrap_or(1);
-            egui::Frame::new().stroke(Stroke::new(1.0, p.border)).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
-                egui::Grid::new(("table", k)).min_col_width(60.0).spacing(Vec2::new(16.0, 6.0)).show(ui, |ui| {
-                    for (ri, r) in rows.iter().enumerate() {
-                        for c in 0..n {
-                            ui.horizontal_wrapped(|ui| inline(ui, r.get(c).map(String::as_str).unwrap_or(""), body - 1.0, ri == 0, o, clicked));
-                        }
-                        ui.end_row();
-                    }
-                });
-            });
+            table(ui, &lines[from..k].join("\n"), o, clicked, &mut HashMap::new(), None);
             ui.add_space(4.0);
             continue;
         }
@@ -153,13 +156,10 @@ pub fn render(ui: &mut egui::Ui, text: &str, o: &Md, clicked: &mut Option<String
                     });
                 }
                 None => {
-                    egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
-                        let r = ui.vertical(|ui| {
-                            for l in &block {
-                                ui.horizontal_wrapped(|ui| inline(ui, l, body, false, o, clicked));
-                            }
-                        });
-                        ui.painter().vline(r.response.rect.left() - 12.0, r.response.rect.y_range(), Stroke::new(2.0, accent()));
+                    quote(ui, |ui| {
+                        for l in &block {
+                            ui.horizontal_wrapped(|ui| inline(ui, l, body, false, o, clicked));
+                        }
                     });
                 }
             }
@@ -168,47 +168,217 @@ pub fn render(ui: &mut egui::Ui, text: &str, o: &Md, clicked: &mut Option<String
         let ln = k;
         k += 1;
         // Alignment wrappers from the toolbar's alignment menu.
-        let (t, align) = align_of(t);
+        let (t, align, justify) = align_of(t);
         if t.is_empty() {
             ui.add_space(8.0);
         } else if let Some((level, rest)) = heading(t) {
-            let size = [26.0, 23.0, 20.0, 18.0, 16.0, 16.0][level - 1] * body / 16.0;
-            ui.add_space(if level <= 2 { 10.0 } else { 6.0 });
-            wrapped(ui, align, |ui| inline(ui, rest, size, true, o, clicked));
+            let size = heading_size(level, body);
+            ui.add_space(heading_gap(level));
+            wrapped(ui, align, t, |ui| inline(ui, rest, size, true, o, clicked));
         } else if t == "---" || t == "***" || t == "___" {
             ui.add_space(6.0);
             line(ui, p.border);
             ui.add_space(6.0);
-        } else if let Some(rest) = t.strip_prefix("- [ ] ").or(t.strip_prefix("- [x] ")).or(t.strip_prefix("- [X] ")) {
-            let mut done = !t.starts_with("- [ ]");
-            let tick = |ui: &mut egui::Ui| {
-                if ui.checkbox(&mut done, "").changed() {
-                    *toggle = Some(ln);
-                }
-            };
-            list_item(ui, indent, tick, |ui| inline(ui, rest, body, false, o, clicked));
-        } else if let Some(rest) = t.strip_prefix("- ").or(t.strip_prefix("* ")).or(t.strip_prefix("+ ")) {
-            let dot = |ui: &mut egui::Ui| {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, body * 1.3), egui::Sense::hover());
-                ui.painter().circle_filled(r.left_center() + Vec2::new(4.0, 1.0), 2.5, p.muted);
-            };
-            list_item(ui, indent + 8.0, dot, |ui| inline(ui, rest, body, false, o, clicked));
-        } else if let Some((num, rest)) = numbered(t) {
-            let number = |ui: &mut egui::Ui| {
-                ui.label(RichText::new(format!("{num}.  ")).size(body).color(p.muted));
-            };
-            list_item(ui, indent + 8.0, number, |ui| inline(ui, rest, body, false, o, clicked));
-        } else {
-            wrapped(ui, align, |ui| inline(ui, t, body, false, o, clicked));
+        } else if let Some((mark, len)) = list_mark(t) {
+            let mut ticked = false;
+            list_item(ui, indent, &mark, body, &mut ticked, |ui| ui.horizontal_wrapped(|ui| inline(ui, &t[len..], body, false, o, clicked)));
+            if ticked {
+                *toggle = Some(ln);
+            }
+        } else if !(justify && justified(ui, t, body, o)) {
+            wrapped(ui, align, t, |ui| inline(ui, t, body, false, o, clicked));
         }
     }
 }
 
-/// Live Preview for the text being typed in: it stays formatted, and its marks (`**`, `# `, `[[ ]]`, …) only show where
-/// the cursor or selection `sel` (characters) touches them, like the original. Hidden marks are still in the text.
-pub fn live_job(text: &str, body: f32, sel: Option<(usize, usize)>, bionic: Option<f32>) -> egui::text::LayoutJob {
+/// The cells of each row of a table, without the spaces around them (byte ranges). The line under the header is left out.
+pub fn table_cells(src: &str) -> Vec<Vec<Range<usize>>> {
+    let mut rows = Vec::new();
+    let mut at = 0;
+    for (n, line) in src.split('\n').enumerate() {
+        let l = line.trim_end();
+        let rule = n < 2 && l.contains('-') && l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'));
+        if !rule {
+            let bars: Vec<usize> = l.match_indices('|').map(|(k, _)| k).filter(|&k| !l[..k].ends_with('\\')).collect();
+            let end = Some(l.len()).filter(|&e| bars.last().is_some_and(|&b| b + 1 < e));
+            let ends: Vec<usize> = bars.iter().copied().chain(end).collect();
+            let cell = |w: &[usize]| {
+                let raw = &l[w[0] + 1..w[1]];
+                let start = at + w[0] + 1 + if raw.trim().is_empty() { raw.len().min(1) } else { raw.len() - raw.trim_start().len() };
+                start..start + raw.trim().len()
+            };
+            rows.push(ends.windows(2).map(cell).collect());
+        }
+        at += line.len() + 1;
+    }
+    rows
+}
+
+/// A cell as it is read and typed: "\|" is a "|" and "<br>" a new line. `cell_source` is the way back.
+pub fn cell_text(raw: &str) -> String {
+    ["<br>", "<br/>", "<br />"].iter().fold(raw.replace("\\|", "|"), |s, br| s.replace(br, "\n"))
+}
+
+pub fn cell_source(text: &str) -> String {
+    text.replace('|', "\\|").replace('\r', "").replace('\n', "<br>")
+}
+
+/// Where a cell was drawn, where its text starts, and its row and column.
+pub struct Cell {
+    pub rect: Rect,
+    pub text: Pos2,
+    pub row: usize,
+    pub col: usize,
+}
+
+/// A table. Columns are as wide as their text if there is room, else long ones wrap; words stay whole, and a table that is
+/// still too wide scrolls sideways. `live`: the cell being typed in and what draws it. `known`: sizes from earlier frames.
+pub fn table(ui: &mut egui::Ui, src: &str, o: &Md, clicked: &mut Option<String>, known: &mut HashMap<u64, f32>, mut live: Option<(Range<usize>, &mut dyn FnMut(&mut egui::Ui))>) -> Vec<Cell> {
+    const PAD: Vec2 = Vec2::new(8.0, 5.0);
+    let rows = table_cells(src);
+    let n = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if n == 0 {
+        ui.label(RichText::new(src).size(o.size).color(pal().text));
+        return Vec::new();
+    }
+    let size = o.size - 1.0;
+    let hash = |what: &dyn Fn(&mut std::hash::DefaultHasher)| {
+        let mut h = std::hash::DefaultHasher::new();
+        (size.to_bits(), o.bionic.map(f32::to_bits), o.icons).hash(&mut h);
+        what(&mut h);
+        h.finish()
+    };
+    // Each column's widest text and longest word.
+    let mut cols = vec![(24.0f32, 24.0f32); n];
+    for (ri, row) in rows.iter().enumerate() {
+        for (r, col) in row.iter().zip(&mut cols) {
+            let raw = &src[r.clone()];
+            let [full, word] = [0, 1].map(|k| hash(&|h| (k, ri == 0, raw).hash(h)));
+            if !(known.contains_key(&full) && known.contains_key(&word)) {
+                let (a, b) = cell_width(ui, &cell_text(raw), size, ri == 0, o);
+                known.insert(full, a);
+                known.insert(word, b);
+            }
+            *col = (col.0.max(known[&full]), col.1.max(known[&word]));
+        }
+    }
+    let room = ui.available_width() - 2.0 * PAD.x * n as f32 - 1.0;
+    let (full, words) = cols.iter().fold((0.0, 0.0), |s, c| (s.0 + c.0, s.1 + c.1));
+    let share = if full <= room { 1.0 } else { ((room - words) / (full - words)).max(0.0) };
+    let widths: Vec<f32> = cols.iter().map(|c| c.1 + (c.0 - c.1) * share).collect();
+    let total = widths.iter().sum::<f32>() + 2.0 * PAD.x * n as f32;
+    let mut cells = Vec::new();
+    let mut draw = |ui: &mut egui::Ui| {
+        let origin = ui.cursor().min;
+        let clip = ui.clip_rect();
+        let line = Stroke::new(1.0, pal().border);
+        let least = ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(size)));
+        let mut y = origin.y;
+        for (ri, row) in rows.iter().enumerate() {
+            let typing = live.as_ref().and_then(|(l, _)| row.iter().position(|r| r.start <= l.start && l.end <= r.end));
+            let key = hash(&|h| {
+                (2, ri == 0).hash(h);
+                widths.iter().for_each(|w| w.to_bits().hash(h));
+                row.iter().for_each(|r| src[r.clone()].hash(h));
+            });
+            // Rows off the screen only take up their height, which keeps long tables fast.
+            let mut height = known.get(&key).copied().unwrap_or(0.0);
+            if height == 0.0 || typing.is_some() || (y + height >= clip.top() && y <= clip.bottom()) {
+                let finished = height;
+                height = least;
+                let mut x = origin.x;
+                for (c, w) in widths.iter().enumerate() {
+                    let text = Pos2::new(x, y) + PAD;
+                    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(text, Vec2::new(*w, 10_000.0))).id_salt((ri, c)));
+                    match (&mut live, row.get(c)) {
+                        (Some((_, edit)), Some(_)) if typing == Some(c) => edit(&mut ui),
+                        (_, Some(r)) => {
+                            // Lines as close as those of a text box.
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for l in cell_text(&src[r.clone()]).split('\n') {
+                                let l = if l.is_empty() { " " } else { l };
+                                ui.horizontal_wrapped(|ui| inline(ui, l, size, ri == 0, o, clicked));
+                            }
+                        }
+                        _ => {}
+                    }
+                    height = height.max(ui.min_rect().height());
+                    cells.push(Cell { rect: Rect::from_min_size(Pos2::new(x, y), Vec2::new(w + 2.0 * PAD.x, 0.0)), text, row: ri, col: c });
+                    x += w + 2.0 * PAD.x;
+                }
+                height += 2.0 * PAD.y;
+                // (Wrapped code is a little lower in a text box.)
+                if typing.is_some() {
+                    height = height.max(finished);
+                }
+                let drawn = cells.len() - n;
+                cells[drawn..].iter_mut().for_each(|c| c.rect.set_height(height));
+                if typing.is_none() {
+                    known.insert(key, height);
+                }
+                ui.painter().hline(origin.x..=origin.x + total, y, line);
+                for x in cells[drawn..].iter().map(|c| c.rect.left()).chain([origin.x + total]) {
+                    ui.painter().vline(x, y..=y + height, line);
+                }
+            }
+            y += height;
+        }
+        ui.painter().hline(origin.x..=origin.x + total, y, line);
+        ui.allocate_space(Vec2::new(total, y - origin.y + 1.0));
+    };
+    if share == 0.0 && words > room {
+        egui::ScrollArea::horizontal().show(ui, draw);
+    } else {
+        draw(ui);
+    }
+    cells
+}
+
+/// How wide a cell's text is on one line, and its longest word.
+// shortcut: icons and equations count as wide as their source; measure them drawn if columns get too wide.
+fn cell_width(ui: &egui::Ui, text: &str, size: f32, head: bool, o: &Md) -> (f32, f32) {
+    let picture = pieces(text, o.icons).iter().filter_map(|p| if let Piece::Image(_, spec) = p { Some(pictures::size(spec).map_or(240.0, |s| s.0)) } else { None }).reduce(f32::max);
+    if let Some(w) = picture {
+        return (w, w.min(80.0));
+    }
+    let galley = ui.fonts_mut(|f| f.layout_job(live_job(text, size, None, o.bionic.filter(|_| !head), Some(head))));
+    let mut word = 0.0f32;
+    for row in &galley.rows {
+        let mut start = None;
+        for g in &row.glyphs {
+            if g.chr.is_whitespace() {
+                start = None;
+            } else {
+                word = word.max(g.pos.x + g.advance_width - *start.get_or_insert(g.pos.x));
+            }
+        }
+    }
+    // (Rounding up, so nothing wraps for a fraction of a pixel. Only very long words, such as addresses, are broken.)
+    let full = galley.size().x.ceil() + 2.0;
+    (full, (word.ceil() + 2.0).min(240.0).min(full))
+}
+
+/// A paragraph with both edges straight.
+// shortcut: only for text without links, pictures, code or equations (those stay left-aligned); needs a text layout of its own.
+fn justified(ui: &mut egui::Ui, text: &str, size: f32, o: &Md) -> bool {
+    let mut job = egui::text::LayoutJob { justify: true, ..Default::default() };
+    for piece in pieces(text, o.icons) {
+        let Piece::Text(s, st) = piece else { return false };
+        styled(&s, false, &st, st.size.unwrap_or(size)).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+    }
+    job.wrap.max_width = ui.available_width();
+    ui.label(job);
+    true
+}
+
+/// Live Preview for the text being typed in: it stays formatted, and its marks (`**`, `# `, `[[ ]]`, …) only show while
+/// the cursor or an end of the selection `sel` (characters) is inside one, so the text doesn't move when it is clicked.
+/// Hidden marks are still in the text. `cell`: a table cell, and whether it is in the header; it has no headings or lists.
+pub fn live_job(text: &str, body: f32, sel: Option<(usize, usize)>, bionic: Option<f32>, cell: Option<bool>) -> egui::text::LayoutJob {
     #[derive(Clone, Copy, PartialEq)]
-    struct S {
+    struct S<'a> {
+        tag: Look<'a>,
+        rise: Option<egui::Align>,
         size: f32,
         bold: bool,
         italic: bool,
@@ -218,12 +388,18 @@ pub fn live_job(text: &str, body: f32, sel: Option<(usize, usize)>, bionic: Opti
         under: bool,
         color: Color32,
         hide: bool,
+        /// More space around the line this ends.
+        gap: f32,
     }
     let p = pal();
     let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(b, _)| b);
     let (sa, sb) = sel.map_or((usize::MAX, 0), |(a, b)| (byte(a), byte(b)));
-    let near = |r: &Range<usize>| sa <= r.end && sb >= r.start;
-    let mut st = vec![S { size: body, bold: false, italic: false, strike: false, code: false, hl: false, under: false, color: p.text, hide: false }; text.len()];
+    let within = |r: Range<usize>| sa > r.start && sa < r.end || sb > r.start && sb < r.end;
+    let words = if cell.is_some() { 0..text.len() } else { inner(text) };
+    let alone = cell.is_none() && !text.contains('\n');
+    let quoted = is_quote(text);
+    let mut code = false;
+    let mut st = vec![S { tag: Look::default(), rise: None, size: body, bold: cell == Some(true), italic: false, strike: false, code: false, hl: false, under: false, color: p.text, hide: false, gap: 0.0 }; text.len()];
     // A mark: hidden, or faint while the cursor is at it.
     let mark = |st: &mut [S], r: Range<usize>, show: bool| st[r].iter_mut().for_each(|s| if show { s.color = p.faint } else { s.hide = true });
     let mut ls = 0;
@@ -231,35 +407,58 @@ pub fn live_job(text: &str, body: f32, sel: Option<(usize, usize)>, bionic: Opti
         let le = ls + line.len();
         let t = line.trim_start();
         let mut at = le - t.len();
-        if let Some((level, rest)) = heading(t) {
-            let size = [26.0, 23.0, 20.0, 18.0, 16.0, 16.0][level - 1] * body / 16.0;
+        // Lines in one text box are as far apart as pieces are.
+        let fence = cell.is_none() && t.starts_with("```");
+        if cell.is_none() && le < text.len() && !code && !fence && !t.starts_with('|') {
+            // (On the last letter: egui has no place for it on the line break, except in an empty line.)
+            let last = line.char_indices().next_back().map_or(le, |(k, _)| ls + k);
+            st[last].gap = 4.0 + heading(text[le + 1..].trim_start()).map_or(0.0, |h| heading_gap(h.0));
+        }
+        if code || fence {
+            code ^= fence;
+            ls = le + 1;
+            continue;
+        }
+        let title = if alone { align_of(t).0 } else { t };
+        if cell.is_some() {
+            at = ls;
+        } else if let Some((level, rest)) = heading(title) {
+            let size = heading_size(level, body);
             st[ls..le].iter_mut().for_each(|s| (s.size, s.bold) = (size, true));
-            let end = at + t.len() - rest.len();
-            mark(&mut st, at..end, near(&(ls..le)));
+            let end = if alone { words.start } else { at + t.len() - rest.len() };
+            mark(&mut st, at..end, !alone && sa <= le && sb >= ls);
             at = end;
         } else if let Some(m) = ["- [ ] ", "- [x] ", "- [X] ", "- ", "* ", "+ ", "> "].into_iter().find(|m| t.starts_with(m)) {
-            mark(&mut st, at..at + m.len(), true);
+            // The bar beside a quote stands for its marks, unless the cursor is before or in one.
+            mark(&mut st, at..at + m.len(), m != "> " || !quoted || sa >= ls && sa < at + m.len());
             at += m.len();
         } else if let Some((num, _)) = numbered(t) {
             mark(&mut st, at..at + num.len() + 2, true);
             at += num.len() + 2;
         }
-        if t.starts_with("```") || t.starts_with('|') {
+        if alone && words.start > 0 {
+            // Drawn beside the text.
+            mark(&mut st, 0..words.start, false);
+            mark(&mut st, words.end..text.len(), false);
+            at = at.max(words.start);
+        }
+        if cell.is_none() && (t.starts_with('|') || t.starts_with("$$")) {
             ls = le + 1;
             continue;
         }
         // Closing marks already paired with an opening one.
         let mut taken = vec![false; le + 1];
         let mut i = at;
-        while i < le {
-            let rest = &text[i..le];
+        let stop = if alone { words.end.max(at) } else { le };
+        while i < stop {
+            let rest = &text[i..stop];
             if taken[i] {
                 i += 1;
                 continue;
             }
             if let Some(e) = rest.strip_prefix("[[").and_then(|r| r.find("]]")) {
                 let (inner, close) = (i + 2..i + 2 + e, i + 2 + e);
-                let show = near(&(i..close + 2));
+                let show = within(i..close + 2);
                 let label = text[inner.clone()].find('|').map_or(inner.start, |k| inner.start + k + 1);
                 mark(&mut st, i..label, show);
                 mark(&mut st, close..close + 2, show);
@@ -267,12 +466,55 @@ pub fn live_job(text: &str, body: f32, sel: Option<(usize, usize)>, bionic: Opti
                 i = close + 2;
                 continue;
             }
+            // The address of a link shows while the cursor is in it.
+            if let Some((m, e)) = rest.strip_prefix('[').and_then(|r| r.find("](")).and_then(|m| Some((i + 1 + m, i + 4 + m + rest[m + 3..].find(')')?))) {
+                let show = within(m..e);
+                mark(&mut st, i..i + 1, show);
+                mark(&mut st, m..e, show);
+                st[i + 1..m].iter_mut().for_each(|s| (s.color, s.under) = (accent(), true));
+                i = e;
+                continue;
+            }
+            // HTML marks stay out of sight, like in a word processor, unless the cursor is inside one.
+            if let Some((tag, e)) = rest.strip_prefix('<').and_then(|r| r.split_once('>').map(|(t, _)| (t, t.len() + 2))) {
+                let name = tag.split(' ').next().unwrap_or("").to_lowercase();
+                let known = ["u", "font", "span", "sub", "sup", "b", "i", "mark", "center", "p"].contains(&name.as_str());
+                if let Some((c, len)) = closing(&rest[e..], &name).filter(|_| known) {
+                    let close = i + e + c;
+                    mark(&mut st, i..i + e, within(i..i + e));
+                    mark(&mut st, close..close + len, within(close..close + len));
+                    taken[close..close + len].iter_mut().for_each(|t| *t = true);
+                    let look = look(tag);
+                    for s in &mut st[i + e..close] {
+                        match name.as_str() {
+                            "u" => s.under = true,
+                            "b" => s.bold = true,
+                            "i" => s.italic = true,
+                            "mark" => s.hl = true,
+                            "sub" => (s.size, s.rise) = (s.size * 0.75, Some(egui::Align::BOTTOM)),
+                            "sup" => (s.size, s.rise) = (s.size * 0.75, Some(egui::Align::TOP)),
+                            _ => {}
+                        }
+                        s.color = look.color.unwrap_or(s.color);
+                        s.size = look.size.unwrap_or(s.size);
+                        s.tag = Look { face: look.face.or(s.tag.face), bg: look.bg.or(s.tag.bg), ..Look::default() };
+                    }
+                    i += e;
+                    continue;
+                }
+            }
+            // The LaTeX of an equation is not Markdown.
+            if let Some(e) = rest.strip_prefix('$').filter(|r| !r.starts_with('$')).and_then(equation) {
+                mark(&mut st, i..i + 1, true);
+                mark(&mut st, i + 1 + e..i + 2 + e, true);
+                i += e + 2;
+                continue;
+            }
             if let Some(m) = ["**", "~~", "==", "*", "`"].into_iter().find(|m| rest.starts_with(m)) {
                 if let Some(e) = rest[m.len()..].find(m).filter(|&e| e > 0) {
                     let close = i + m.len() + e;
-                    let show = near(&(i..close + m.len()));
-                    mark(&mut st, i..i + m.len(), show);
-                    mark(&mut st, close..close + m.len(), show);
+                    mark(&mut st, i..i + m.len(), within(i..i + m.len()));
+                    mark(&mut st, close..close + m.len(), within(close..close + m.len()));
                     taken[close..close + m.len()].iter_mut().for_each(|t| *t = true);
                     for s in &mut st[i + m.len()..close] {
                         match m {
@@ -335,17 +577,25 @@ pub fn live_job(text: &str, body: f32, sel: Option<(usize, usize)>, bionic: Opti
     let mut add = |run: &str, s: S| {
         let mut f = egui::TextFormat { color: s.color, ..Default::default() };
         f.font_id = if s.hide {
-            egui::FontId::proportional(1.0)
+            // Long marks such as a font's would leave a gap at size 1.
+            egui::FontId::proportional(0.02)
         } else if s.code {
             egui::FontId::monospace(s.size - 2.0)
         } else {
-            egui::FontId::new(s.size, fam(s.bold, s.italic))
+            egui::FontId::new(s.size, s.tag.face.map_or_else(|| fam(s.bold, s.italic), |n| typeface::family(n, s.bold, s.italic)))
         };
+        f.valign = s.rise.unwrap_or(egui::Align::Center);
+        if s.gap > 0.0 {
+            f.line_height = Some((s.size * 1.33).round() + s.gap);
+        }
         if s.hide {
             f.color = Color32::TRANSPARENT;
         }
         if s.code {
             f.background = p.panel;
+        }
+        if let Some(bg) = s.tag.bg {
+            f.background = bg;
         }
         if s.hl {
             f.background = Color32::from_rgba_unmultiplied(255, 208, 0, 70);
@@ -368,52 +618,231 @@ pub fn live_job(text: &str, body: f32, sel: Option<(usize, usize)>, bionic: Opti
     job
 }
 
-/// A list line: its marker, then text that wraps beside the marker rather than under it.
-fn list_item(ui: &mut egui::Ui, indent: f32, marker: impl FnOnce(&mut egui::Ui), text: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(indent);
-        marker(ui);
-        ui.vertical(|ui| ui.horizontal_wrapped(text));
-    });
+fn heading_size(level: usize, body: f32) -> f32 {
+    [26.0, 23.0, 20.0, 18.0, 16.0, 16.0][level - 1] * body / 16.0
 }
 
-/// Text that wraps, optionally centred or right-aligned. egui can't align wrapped widgets, so last frame's width sets the gap.
-fn wrapped(ui: &mut egui::Ui, align: egui::Align, add: impl FnOnce(&mut egui::Ui)) {
+/// The space above a heading.
+fn heading_gap(level: usize) -> f32 {
+    if level <= 2 { 10.0 } else { 6.0 }
+}
+
+enum Mark<'a> {
+    Task(bool),
+    Dot,
+    Number(&'a str),
+}
+
+/// What a list line starts with, and its length in the text.
+fn list_mark(t: &str) -> Option<(Mark<'_>, usize)> {
+    if ["- [ ] ", "- [x] ", "- [X] "].iter().any(|m| t.starts_with(m)) {
+        Some((Mark::Task(!t.starts_with("- [ ]")), 6))
+    } else if ["- ", "* ", "+ "].iter().any(|m| t.starts_with(m)) {
+        Some((Mark::Dot, 2))
+    } else {
+        numbered(t).map(|(n, rest)| (Mark::Number(n), t.len() - rest.len()))
+    }
+}
+
+/// A list line: its marker, then text that wraps beside the marker rather than under it.
+fn list_item<R>(ui: &mut egui::Ui, indent: f32, mark: &Mark, body: f32, ticked: &mut bool, text: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let p = pal();
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(if let Mark::Task(_) = mark { indent } else { indent + 8.0 });
+        match mark {
+            Mark::Task(done) => *ticked = ui.checkbox(&mut done.clone(), "").changed(),
+            Mark::Dot => {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, body * 1.3), egui::Sense::hover());
+                ui.painter().circle_filled(r.left_center() + Vec2::new(4.0, 1.0), 2.5, p.muted);
+            }
+            Mark::Number(n) => _ = ui.label(RichText::new(format!("{n}  ")).size(body).color(p.muted)),
+        }
+        ui.vertical(text).inner
+    })
+    .inner
+}
+
+fn quote<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let frame = egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 4, top: 2, bottom: 2 });
+    let r = frame.show(ui, |ui| ui.vertical(add)).inner;
+    ui.painter().vline(r.response.rect.left() - 12.0, r.response.rect.y_range(), Stroke::new(2.0, accent()));
+    r.inner
+}
+
+fn indent_of(raw: &str) -> f32 {
+    raw.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 16.0 } else { 4.0 }).sum()
+}
+
+/// A quote and nothing else (callouts look different).
+fn is_quote(text: &str) -> bool {
+    !text.trim_start().starts_with("> [!") && !text.is_empty() && text.lines().all(|l| l.trim_start().starts_with('>'))
+}
+
+/// Byte `at`, or the end of the quote mark it is before or in: a click at the start of a line means its first word.
+pub fn past_quote(text: &str, at: usize) -> usize {
+    let ls = text[..at].rfind('\n').map_or(0, |k| k + 1);
+    let line = text[ls..].split('\n').next().unwrap_or("");
+    let words = line.trim_start().strip_prefix('>').map_or(line, str::trim_start);
+    if is_quote(text) { at.max(ls + line.len() - words.len()) } else { at }
+}
+
+/// The part of a one-line piece that is typed in: without the marks at its ends, which are drawn (or done) by `framed`.
+pub fn inner(text: &str) -> Range<usize> {
+    if text.contains('\n') || text.trim_start().starts_with("> [!") {
+        return 0..text.len();
+    }
+    let t = text.trim_start();
+    let at = text.len() - t.len();
+    if let Some(r) = t.strip_prefix('>') {
+        return text.len() - r.trim_start().len()..text.len();
+    }
+    if let Some((_, n)) = list_mark(t) {
+        return at + n..text.len();
+    }
+    let (words, ..) = align_of(t);
+    // (`words` is a part of `text`.)
+    let start = if words.len() < t.len() { words.as_ptr() as usize - text.as_ptr() as usize } else { 0 };
+    let head = heading(words).map_or(0, |(_, rest)| if start == 0 { at } else { 0 } + words.len() - rest.len());
+    let end = if words.len() < t.len() { start + words.len() } else { text.len() };
+    (start + head).min(end)..end
+}
+
+/// Draws `add`, the text box for piece `text`, exactly where `render` puts its words: same marker, indent and space around
+/// it. So nothing moves when typing starts or ends.
+pub fn framed<R>(ui: &mut egui::Ui, text: &str, body: f32, ticked: &mut bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let t = text.trim_start();
+    if is_quote(text) {
+        return quote(ui, add);
+    }
+    if text.contains('\n') {
+        if let Some((level, _)) = heading(t) {
+            ui.add_space(heading_gap(level));
+        }
+        return add(ui);
+    }
+    if let Some((mark, _)) = list_mark(t) {
+        return list_item(ui, indent_of(text), &mark, body, ticked, add);
+    }
+    if let Some((level, _)) = heading(align_of(t).0) {
+        ui.add_space(heading_gap(level));
+        // Its level, in the margin.
+        let at = ui.cursor().min + Vec2::new(-6.0, heading_size(level, body) * 0.67);
+        ui.painter().text(at, egui::Align2::RIGHT_CENTER, "#".repeat(level), egui::FontId::proportional(body * 0.8), pal().faint);
+    }
+    add(ui)
+}
+
+/// Text that wraps, optionally centred or right-aligned. egui can't align wrapped widgets, so they are
+/// measured with the whole width once, and that width sets the gap from then on.
+fn wrapped(ui: &mut egui::Ui, align: egui::Align, text: &str, add: impl FnOnce(&mut egui::Ui)) {
     if align == egui::Align::Min {
         ui.horizontal_wrapped(add);
         return;
     }
-    let id = ui.next_auto_id().with("aligned");
-    let last: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
-    let gap = (ui.available_width() - last - 2.0).max(0.0) * align.to_factor();
+    let id = ui.next_auto_id().with((text, ui.available_width() as i32));
+    let last: Option<f32> = ui.data(|d| d.get_temp(id));
+    let gap = last.map_or(0.0, |w| (ui.available_width() - w - 0.5).max(0.0) * align.to_factor());
     let mut width = 0.0;
     ui.horizontal(|ui| {
         ui.add_space(gap);
         width = ui.horizontal_wrapped(add).response.rect.width();
     });
-    if (width - last).abs() > 0.5 {
-        ui.data_mut(|d| d.insert_temp(id, width));
-        ui.ctx().request_repaint();
+    match last {
+        None => {
+            ui.data_mut(|d| d.insert_temp(id, width));
+            ui.ctx().request_discard("aligned text was measured");
+        }
+        // Other fonts or text size: measure again.
+        Some(w) if (width - w).abs() > 0.5 => {
+            ui.data_mut(|d| d.remove::<f32>(id));
+            ui.ctx().request_repaint();
+        }
+        _ => {}
     }
 }
 
-/// `<center>…</center>` and `<p align="…">…</p>` around a whole line.
-fn align_of(t: &str) -> (&str, egui::Align) {
+/// `<center>…</center>` and `<p align="…" dir="…">…</p>` around a whole line: the text, where it goes, and if both edges are straight.
+// shortcut: right-to-left text goes to the right, but its words are not put in order for Arabic or Hebrew (egui can't do that yet).
+pub fn align_of(t: &str) -> (&str, egui::Align, bool) {
     if let Some(r) = t.strip_prefix("<center>") {
-        return (r.trim_end_matches("</center>"), egui::Align::Center);
+        return (r.trim_end_matches("</center>"), egui::Align::Center, false);
     }
-    if let Some(r) = t.strip_prefix("<p align=\"") {
-        if let Some((a, rest)) = r.split_once("\">") {
-            let al = match a {
-                "center" => egui::Align::Center,
-                "right" => egui::Align::Max,
-                _ => egui::Align::Min,
-            };
-            return (rest.trim_end_matches("</p>"), al);
+    let Some((tag, rest)) = t.strip_prefix("<p ").and_then(|r| r.split_once('>')) else { return (t, egui::Align::Min, false) };
+    let align = tag.split("align=\"").nth(1).and_then(|a| a.split('"').next());
+    let al = match align {
+        Some("center") => egui::Align::Center,
+        Some("right") => egui::Align::Max,
+        None if tag.contains("dir=\"rtl\"") => egui::Align::Max,
+        _ => egui::Align::Min,
+    };
+    (rest.trim_end_matches("</p>"), al, align == Some("justify"))
+}
+
+/// What a `<font>`, `<span>` or `<u>` tag says about its text.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Look<'a> {
+    color: Option<Color32>,
+    bg: Option<Color32>,
+    face: Option<&'a str>,
+    size: Option<f32>,
+}
+
+fn look(tag: &str) -> Look<'_> {
+    let mut out = Look::default();
+    let mut rest = tag;
+    while let Some((before, after)) = rest.split_once('=') {
+        let key = before.rsplit(' ').next().unwrap_or("").trim();
+        let q = after.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let (value, more) = match q {
+            Some(q) => after[1..].split_once(q).unwrap_or((&after[1..], "")),
+            None => after.split_once(' ').unwrap_or((after, "")),
+        };
+        rest = more;
+        let parts: Vec<(&str, &str)> = if key == "style" { value.split(';').filter_map(|d| d.split_once(':')).collect() } else { vec![(key, value)] };
+        for (k, v) in parts {
+            let v = v.trim();
+            match k.trim() {
+                "color" => out.color = graphs::color(v),
+                "background" | "background-color" => out.bg = graphs::color(v),
+                "face" | "font-family" => out.face = v.split(',').next().map(|f| f.trim_matches(['\'', '"', ' '])).filter(|f| !f.is_empty()),
+                "font-size" => {
+                    let points = if v.ends_with("pt") { 4.0 / 3.0 } else { 1.0 };
+                    out.size = v.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse::<f32>().ok().filter(|n| n.is_finite() && !v.ends_with("em")).map(|n| (n * points).clamp(4.0, 200.0));
+                }
+                _ => {}
+            }
         }
     }
-    (t, egui::Align::Min)
+    out
+}
+
+/// Where in `s` the closing tag of an already open `name` is, and its length.
+fn closing(s: &str, name: &str) -> Option<(usize, usize)> {
+    let mut open = 1;
+    let mut at = 0;
+    while let Some(i) = s[at..].find('<') {
+        let tag = &s[at + i..];
+        let e = tag.find('>')?;
+        let word = |t: &str| t.split([' ', '>']).next().is_some_and(|n| n.eq_ignore_ascii_case(name));
+        if tag.strip_prefix("</").is_some_and(word) {
+            open -= 1;
+            if open == 0 {
+                return Some((at + i, e + 1));
+            }
+        } else if word(&tag[1..]) {
+            open += 1;
+        }
+        at += i + 1;
+    }
+    None
+}
+
+/// Length of the equation `s` starts with, which ends at a "$". "5$ or 6$" and the like are money.
+fn equation(s: &str) -> Option<usize> {
+    let e = s.find('$')?;
+    let ok = e > 0 && !s.starts_with(' ') && !s[..e].ends_with([' ', '\\']) && !s[e + 1..].starts_with(|c: char| c.is_ascii_digit());
+    ok.then_some(e)
 }
 
 #[derive(Clone, Default)]
@@ -427,6 +856,8 @@ struct St {
     sup: bool,
     color: Option<Color32>,
     bg: Option<Color32>,
+    face: Option<String>,
+    size: Option<f32>,
 }
 
 enum Piece {
@@ -451,6 +882,8 @@ fn flush(buf: &mut String, out: &mut Vec<Piece>, st: &St) {
 fn pieces(text: &str, icons_on: bool) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::new();
     let mut st = St::default();
+    // How the text looked before each open <font> or <span>.
+    let mut outer: Vec<St> = Vec::new();
     let mut buf = String::new();
     let mut rest = text;
     while let Some(ch) = rest.chars().next() {
@@ -497,12 +930,21 @@ fn pieces(text: &str, icons_on: bool) -> Vec<Piece> {
                 continue;
             }
         }
-        if ch == '`' || (ch == '$' && !rest.starts_with("$$")) {
+        if ch == '`' {
             if let Some(e) = rest[1..].find(ch) {
                 flush(&mut buf, &mut out, &st);
-                let inner = rest[1..1 + e].to_string();
-                out.push(if ch == '`' { Piece::Code(inner) } else { Piece::Math(inner) });
+                out.push(Piece::Code(rest[1..1 + e].to_string()));
                 rest = &rest[e + 2..];
+                continue;
+            }
+        }
+        if ch == '$' {
+            let n = if rest.starts_with("$$") { 2 } else { 1 };
+            let end = if n == 2 { rest[2..].find("$$").filter(|&e| e > 0) } else { equation(&rest[1..]) };
+            if let Some(e) = end {
+                flush(&mut buf, &mut out, &st);
+                out.push(Piece::Math(rest[n..n + e].trim().to_string()));
+                rest = &rest[e + 2 * n..];
                 continue;
             }
         }
@@ -513,7 +955,6 @@ fn pieces(text: &str, icons_on: bool) -> Vec<Piece> {
                 let known = ["u", "/u", "font", "/font", "span", "/span", "sub", "/sub", "sup", "/sup", "b", "/b", "i", "/i", "mark", "/mark", "br", "center", "/center", "p", "/p"];
                 if known.contains(&name.as_str()) {
                     flush(&mut buf, &mut out, &st);
-                    let attr = |key: &str| tag.split(key).nth(1).map(|r| r.trim_start_matches(['=', '"', ':', ' ']).split(['"', ';']).next().unwrap_or("").trim().to_string());
                     match name.as_str() {
                         "u" => st.under = true,
                         "/u" => st.under = false,
@@ -523,10 +964,16 @@ fn pieces(text: &str, icons_on: bool) -> Vec<Piece> {
                         "/i" => st.italic = false,
                         "mark" => st.hl = true,
                         "/mark" => st.hl = false,
-                        "font" => st.color = attr("color").and_then(|c| graphs::color(&c)),
-                        "/font" => st.color = None,
-                        "span" => st.bg = attr("background").and_then(|c| graphs::color(&c)),
-                        "/span" => st.bg = None,
+                        "font" | "span" => {
+                            outer.push(st.clone());
+                            let l = look(tag);
+                            (st.color, st.bg, st.size) = (l.color.or(st.color), l.bg.or(st.bg), l.size.or(st.size));
+                            st.face = l.face.map(String::from).or(st.face);
+                        }
+                        "/font" | "/span" => {
+                            let o = outer.pop().unwrap_or_default();
+                            st = St { color: o.color, bg: o.bg, face: o.face, size: o.size, ..st };
+                        }
                         "sub" => st.sub = true,
                         "/sub" => st.sub = false,
                         "sup" => st.sup = true,
@@ -593,7 +1040,7 @@ fn small_digits(s: &str, sup: bool) -> String {
     s.bytes().map(|b| set[(b - b'0') as usize]).collect()
 }
 
-fn fam(b: bool, i: bool) -> FontFamily {
+pub fn fam(b: bool, i: bool) -> FontFamily {
     if b {
         FontFamily::Name("bold".into())
     } else if i {
@@ -637,34 +1084,49 @@ fn image(ui: &mut egui::Ui, target: &str, spec: &str, text: f32, clicked: &mut O
     }
 }
 
+/// `text` the way `st` says. `bold`: also for Bionic Reading and headings.
+fn styled(text: &str, bold: bool, st: &St, size: f32) -> RichText {
+    let family = st.face.as_ref().map_or_else(|| fam(bold || st.bold, st.italic), |f| typeface::family(f, bold || st.bold, st.italic));
+    let mut r = RichText::new(text).size(size).family(family).color(st.color.unwrap_or(pal().text));
+    if st.strike {
+        r = r.strikethrough();
+    }
+    if st.under {
+        r = r.underline();
+    }
+    if st.hl {
+        r = r.background_color(Color32::from_rgba_unmultiplied(255, 208, 0, 70));
+    }
+    if let Some(bg) = st.bg {
+        r = r.background_color(bg);
+    }
+    r
+}
+
 /// Inline Markdown as one widget per word, so lines wrap. Bionic Reading bolds the start of plain words.
 fn inline(ui: &mut egui::Ui, text: &str, size: f32, heading: bool, o: &Md, clicked: &mut Option<String>) {
     let p = pal();
     ui.spacing_mut().item_spacing.x = 0.0;
-    for piece in pieces(text, o.icons) {
+    let pieces = pieces(text, o.icons);
+    // Rows as high as the tallest thing in them from the start, so small and large text share a middle line.
+    let tall = pieces.iter().map(|p| match p {
+        Piece::Text(_, st) => st.size.map_or(0.0, |s| ui.fonts_mut(|f| f.row_height(&egui::FontId::new(s, fam(false, false))))),
+        Piece::Math(s) => math::height(ui, s, size),
+        _ => 0.0,
+    });
+    let tall = tall.fold(0.0, f32::max);
+    if tall > ui.cursor().height() {
+        ui.set_row_height(tall);
+    }
+    for piece in pieces {
         match piece {
             Piece::Text(s, st) => {
                 // Digits have their own small characters; other sub- and superscript text is just drawn smaller.
                 let raised = st.sub || st.sup;
                 let digits = raised && s.chars().all(|c| c.is_ascii_digit());
+                let size = st.size.unwrap_or(size);
                 let sz = if raised && !digits { size * 0.75 } else { size };
                 let s = if digits { small_digits(&s, st.sup) } else { s };
-                let style = |r: RichText, b: bool| {
-                    let mut r = r.size(sz).family(fam(b || st.bold || heading, st.italic)).color(st.color.unwrap_or(p.text));
-                    if st.strike {
-                        r = r.strikethrough();
-                    }
-                    if st.under {
-                        r = r.underline();
-                    }
-                    if st.hl {
-                        r = r.background_color(Color32::from_rgba_unmultiplied(255, 208, 0, 70));
-                    }
-                    if let Some(bg) = st.bg {
-                        r = r.background_color(bg);
-                    }
-                    r
-                };
                 // Spaces stay at the end of words, so a wrapped line doesn't start with one.
                 for word in s.split_inclusive(' ') {
                     let core = word.trim_end();
@@ -678,11 +1140,11 @@ fn inline(ui: &mut egui::Ui, text: &str, size: f32, heading: bool, o: &Md, click
                         };
                         let split = core.char_indices().nth(n).map(|(b, _)| b).unwrap_or(core.len());
                         let mut job = egui::text::LayoutJob::default();
-                        style(RichText::new(&word[..split]), true).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
-                        style(RichText::new(&word[split..]), false).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+                        styled(&word[..split], true, &st, sz).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+                        styled(&word[split..], false, &st, sz).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
                         ui.label(job);
                     } else {
-                        ui.label(style(RichText::new(word), false));
+                        ui.label(styled(word, heading, &st, sz));
                     }
                 }
             }
@@ -690,7 +1152,7 @@ fn inline(ui: &mut egui::Ui, text: &str, size: f32, heading: bool, o: &Md, click
                 ui.label(RichText::new(s).size(size - 2.0).monospace().color(p.text).background_color(p.panel));
             }
             Piece::Math(s) => {
-                ui.label(RichText::new(s).size(size).family(fam(false, true)).color(p.text));
+                math::show(ui, &s, size, false);
             }
             Piece::Image(target, spec) => image(ui, &target, &spec, size, clicked),
             Piece::Link(target, label) => {
@@ -728,28 +1190,81 @@ mod tests {
         assert_eq!(get(true)[1], "one\ntwo");
         assert_eq!(blocks("```\nopen", false, false), vec![0..8]);
         assert!(blocks("", true, false).is_empty());
+        assert_eq!(blocks("$$\nx\n$$\n$$y$$\n$$ open", false, false), vec![0..7, 8..13, 14..21]);
     }
 
     #[test]
     fn live_preview_hides_marks_away_from_the_cursor() {
         // The text of each section that is drawn (not hidden).
         let shown = |t: &str, sel| {
-            let job = live_job(t, 16.0, sel, None);
+            let job = live_job(t, 16.0, sel, None, None);
             job.sections.iter().filter(|s| s.format.color != Color32::TRANSPARENT).map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0]).collect::<String>()
         };
         let t = "# Title\nsome **bold** and [[Note|label]] `x`";
         assert_eq!(shown(t, None), "Title\nsome bold and label x");
-        // Cursor on the heading line shows "# "; inside the bold word shows its marks only.
+        // Several lines: the cursor's line shows its "# ". Other marks only show with the cursor inside them.
         assert_eq!(shown(t, Some((2, 2))), "# Title\nsome bold and label x");
-        assert_eq!(shown(t, Some((15, 15))), "Title\nsome **bold** and label x");
-        let job = live_job(t, 16.0, None, None);
+        assert_eq!(shown(t, Some((15, 15))), "Title\nsome bold and label x");
+        assert_eq!(shown(t, Some((14, 14))), "Title\nsome **bold and label x");
+        assert_eq!(shown("## some", Some((1, 1))), "some");
+        let job = live_job(t, 16.0, None, None, None);
         let bold = job.sections.iter().find(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0] == "bold").unwrap();
         assert_eq!(bold.format.font_id.family, FontFamily::Name("bold".into()));
-        assert!(live_job("", 16.0, None, None).sections.len() == 1);
+        assert!(live_job("", 16.0, None, None, None).sections.len() == 1);
+        let t = "<p align=\"right\">a <u>b<u>c</u></u> $x*y*z$</p>";
+        assert_eq!(shown(t, Some((18, 18))), "a bc $x*y*z$");
+        assert_eq!(shown(t, Some((3, 3))), "a bc $x*y*z$");
         // Bionic Reading stays while typing: "reading" (7 letters, share 0.5) gets 4 bold, "go" 1; bold text is left alone.
-        let job = live_job("reading go **all**", 16.0, None, Some(0.5));
+        let job = live_job("reading go **all**", 16.0, None, Some(0.5), None);
         let bolded: Vec<&str> = job.sections.iter().filter(|s| s.format.font_id.family == FontFamily::Name("bold".into())).map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0]).collect();
         assert_eq!(bolded, ["read", "g", "all"]);
+    }
+
+    /// Clicking into a line and out of it moves nothing: its text box is as high as the finished text, and so is the one
+    /// for several lines.
+    #[test]
+    fn typing_moves_nothing() {
+        let ctx = egui::Context::default();
+        crate::fonts(&ctx);
+        let long = "words that go on and on until the line is full and must wrap to the next one, twice if that can be managed at all, so more words";
+        for t in ["one", long, "# Head", "## Head", "#### Head", "- item", &format!("- {long}"), "    - deep", "- [ ] task", &format!("12. {long}"), "> quote", "a **b** [[N|c]] `d` *e*", "<center># Mid</center>", "a\nb\nc", "a\n## Head\nb", "> a\n> b", "a <span style=\"font-size:28px\">big</span> b"] {
+            for bionic in [None, Some(0.5)] {
+                let mut h = [0.0f32; 2];
+                let mut words = [Rect::NOTHING; 2];
+                for _ in 0..4 {
+                    let (mut top, mut middle) = (0, 0);
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        crate::style(ui.ctx());
+                        let o = Md { size: 16.0, bionic, icons: true, plugins: true };
+                        let shapes = |ui: &egui::Ui| ui.ctx().graphics(|g| g.get(ui.layer_id()).map_or(0, |l| l.all_entries().count()));
+                        top = shapes(ui);
+                        h[0] = ui.scope(|ui| { ui.set_width(700.0); render(ui, t, &o, &mut None, &mut None) }).response.rect.height();
+                        let edit = |ui: &mut egui::Ui| {
+                            let mut job = live_job(t, 16.0, Some((999, 999)), bionic, None);
+                            job.wrap.max_width = ui.available_width();
+                            job.halign = align_of(t).1;
+                            let g = ui.fonts_mut(|f| f.layout_job(job));
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), g.size().y), egui::Sense::hover());
+                            let left = if g.job.halign == egui::Align::Center { r.center_top() } else { r.min };
+                            ui.painter().galley(left, g, Color32::WHITE);
+                        };
+                        middle = shapes(ui);
+                        h[1] = ui.scope(|ui| { ui.set_width(700.0); framed(ui, t, 16.0, &mut false, edit) }).response.rect.height();
+                    });
+                    out.textures_delta.clear();
+                    let all: Vec<_> = out.shapes.iter().map(|s| if let egui::Shape::Text(t) = &s.shape { t.galley.rows.iter().filter(|r| !r.visuals.mesh_bounds.is_negative()).fold(Rect::NOTHING, |a, r| a.union(r.visuals.mesh_bounds.translate(t.pos.to_vec2() + r.pos.to_vec2()))) } else { Rect::NOTHING }).collect();
+                    words = [&all[top..middle], &all[middle..]].map(|s| s.iter().fold(Rect::NOTHING, |a, r| a.union(*r)));
+                }
+                // (Headings also show their level in the margin, several lines sit a little lower, and hidden marks at the end count.)
+                let slack = if t.contains('\n') { 8.0 } else if t.starts_with('<') { 4.0 } else { 1.5 };
+                assert!((words[0].right() - words[1].right()).abs() <= slack && (words[1].top() - words[0].top() - h[0] - 4.0).abs() <= slack, "{words:?} {t}");
+                assert!(heading(align_of(t).0).is_some() || t.contains('\n') || (words[0].left() - words[1].left()).abs() <= slack, "{words:?} {t}");
+                assert!((h[0] - h[1]).abs() <= 1.0, "{h:?} {t}");
+            }
+        }
+        assert_eq!([past_quote("> a\n> b", 4), past_quote("> a\n> b", 7), past_quote("a > b", 0)], [6, 7, 0]);
+        let part = |t: &'static str| &t[inner(t)];
+        assert_eq!([part("## a"), part("  - b"), part("- [x] c"), part("> d"), part("<p align=\"right\"># e</p>"), part("f"), part("<center></center>")], ["a", "b", "c", "d", "e", "f", ""]);
     }
 
     #[test]
@@ -772,5 +1287,14 @@ mod tests {
         }
         assert_eq!(small_digits("12", true) + &small_digits("0", false), "¹²₀");
         assert_eq!(align_of("<center>hi</center>").0, "hi");
+        assert_eq!(align_of("<p align=\"justify\" dir=\"rtl\">hi</p>"), ("hi", egui::Align::Min, true));
+        assert_eq!(align_of("<p dir=\"rtl\">hi</p>").1, egui::Align::Max);
+        // Fonts and sizes, one inside the other; money is no equation.
+        let ps = pieces("<span style=\"font-family:'Arial', x\">a<span style=\"font-size:12pt; background-color:#ff0000\">b</span>c</span>d $x^2$ or 5$ and 6$ $$y$$", true);
+        let looks: Vec<_> = ps.iter().filter_map(|p| if let Piece::Text(s, st) = p { Some((s.as_str(), st.face.as_deref(), st.size, st.bg.is_some())) } else { None }).collect();
+        assert_eq!(looks[..4], [("a", Some("Arial"), None, false), ("b", Some("Arial"), Some(16.0), true), ("c", Some("Arial"), None, false), ("d ", None, None, false)]);
+        assert_eq!(looks[4].0, " or 5$ and 6$ ");
+        assert_eq!(ps.iter().filter(|p| matches!(p, Piece::Math(m) if m == "x^2" || m == "y")).count(), 2);
+        assert_eq!((numbered("12) a"), numbered("1. b"), numbered("1.b")), (Some(("12)", "a")), Some(("1.", "b")), None));
     }
 }

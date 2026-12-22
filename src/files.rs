@@ -5,6 +5,8 @@ use crate::*;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
     Rename,
+    /// The name shown for the vault; its folder keeps its own.
+    Vault,
     Icon,
     Color,
     Move,
@@ -100,6 +102,11 @@ impl App {
         }
     }
 
+    pub fn ask_vault_name(&mut self) {
+        let name = self.vault_name();
+        self.ask = Some(Ask { act: Act::Vault, text: name.clone(), name, folder: true, color: String::new(), fresh: true });
+    }
+
     pub fn ask_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut ask) = self.ask.take() else { return };
         let p = pal();
@@ -112,6 +119,7 @@ impl App {
             });
             let (verb, hint) = match ask.act {
                 Act::Rename => ("Rename", "New name"),
+                Act::Vault => ("Rename", "Leave empty for the folder's name"),
                 Act::Move => ("Move", "Type a folder..."),
                 Act::Color => ("Text color of", ""),
                 _ => ("Icon for", "Search icons..."),
@@ -129,8 +137,12 @@ impl App {
             }
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.add_space(8.0);
+            if ask.act == Act::Vault {
+                ui.label(RichText::new("Only changes the name shown in this app. The vault's folder stays as it is.").size(12.0).color(p.muted));
+                ui.add_space(8.0);
+            }
             done = match ask.act {
-                Act::Rename => self.ask_rename(ui, &ask, enter),
+                Act::Rename | Act::Vault => self.ask_rename(ui, &ask, enter),
                 Act::Move => self.ask_move(ui, &ask, enter),
                 _ => self.ask_icon(ui, &mut ask, &p),
             };
@@ -147,6 +159,17 @@ impl App {
             ok |= ui.add(egui::Button::new(RichText::new("Rename").color(Color32::WHITE)).fill(accent())).clicked();
         });
         let new = ask.text.trim();
+        if ok && ask.act == Act::Vault {
+            let path = self.vault.root.display().to_string();
+            self.set.names.retain(|n| n.0 != path);
+            // (The settings file puts "|" and "~" between names.)
+            let new = new.replace(['|', '~'], "");
+            if !new.trim().is_empty() {
+                self.set.names.push((path, new.trim().into()));
+            }
+            self.save_settings();
+            return true;
+        }
         if ok && !new.is_empty() {
             let parent = chrome::parent(&ask.name);
             let new = if parent.is_empty() { new.to_string() } else { format!("{parent}/{new}") };
@@ -532,7 +555,7 @@ mod tests {
         app.set.order.clear();
         // The first folder goes down between the notes.
         let y = (10..50).map(|k| k as f32 * 10.0).find(|&y| {
-            drag(&mut app, y, 85.0);
+            drag(&mut app, y, 95.0); // past the middle of the third row, wherever in its first 10 pixels a row is grabbed
             !app.set.order.is_empty()
         });
         assert!(y.is_some());
@@ -619,5 +642,37 @@ mod tests {
         press(&ctx, &mut app, Pos2::new(title.center().x, 700.0), egui::PointerButton::Primary);
         assert_eq!(note::selection(&ctx, app.editor_id(i)), Some((14, 14)));
         assert_eq!(app.vault.notes[i].text, "one\n\ntwo words here");
+    }
+
+    /// The vault's name is changed in a popup, for this app only, and the row at the bottom opens the settings.
+    #[test]
+    fn the_vault_gets_a_name() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        let mut app = App::new(Some(PathBuf::from("unused.png")));
+        assert_eq!(app.status, "");
+        let (root, folder) = (app.vault.root.clone(), app.vault_name());
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0)));
+            ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| app.draw(ui)).textures_delta.clear();
+        };
+        let click = |app: &mut App, pos: Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+            frame(app, vec![]);
+        };
+        let enter = || egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        frame(&mut app, vec![]);
+        for (typed, shown) in [("My | vault", "My  vault"), ("", folder.as_str())] {
+            click(&mut app, Pos2::new(24.0, 18.0));
+            app.ask.as_mut().expect("the name opens the popup").text = typed.into();
+            frame(&mut app, vec![enter()]);
+            assert!(app.ask.is_none());
+            assert_eq!((app.vault_name().as_str(), &app.vault.root), (shown, &root));
+        }
+        click(&mut app, Pos2::new(60.0, 680.0));
+        assert!(app.settings.is_some());
     }
 }

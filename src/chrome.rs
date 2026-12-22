@@ -1,10 +1,7 @@
-//! Everything around the note: the top row, ribbon, file explorer (Mobile Explorer), view header and Editing Toolbar.
+//! Everything around the note: the top row, file explorer (Mobile Explorer), view header and Editing Toolbar.
 //! Sizes and colors were measured on a picture of the original (see MECHANICS.md).
 
 use crate::*;
-
-/// Size of the original's ribbon and toolbar icon buttons.
-const BTN: f32 = 30.0;
 
 /// A folder, note or other file as the explorer lists it.
 pub struct Entry {
@@ -45,7 +42,7 @@ pub fn show_on_disk(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 impl App {
-    /// The tabs above the note. The ribbon and the explorer beside them reach up to the top of the window.
+    /// The tabs above the note. The explorer beside them reaches up to the top of the window.
     pub fn top_row(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -94,49 +91,19 @@ impl App {
         }
     }
 
-    pub fn ribbon(&mut self, ui: &mut egui::Ui) {
-        let p = pal();
-        let mut run = None;
-        ui.add_space(4.0);
-        ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            for cmd in RIBBON {
-                if self.set.ribbon_hidden.iter().any(|h| h == cmd) {
-                    continue;
-                }
-                let (icon, label) = match cmd {
-                    "app:theme" => ("sun", "Toggle light and dark mode"),
-                    "app:palette" => ("terminal", "Open command palette"),
-                    "app:random" => ("dice", "Open random note"),
-                    _ => ("ruler", "Toggle readable line length"),
-                };
-                if icons::button(ui, icon, label, BTN, p.muted, p.hover, false).clicked() {
-                    run = Some(cmd);
-                }
-            }
-        });
-        if let Some(c) = run {
-            let ctx = ui.ctx().clone();
-            self.run(&ctx, c);
-        }
-    }
-
     pub fn sidebar(&mut self, ui: &mut egui::Ui) {
         let p = pal();
         egui::Panel::bottom("vault").exact_size(42.0).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(16, 0))).show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                icons::paint(ui.painter(), r, "chevrons-up-down", p.muted);
-                if ui.add(egui::Button::new(RichText::new(self.vault_name()).font(bold(14.0)).color(p.text)).frame(false)).clicked() {
-                    self.settings = Some(Page::General);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    if icons::button(ui, "settings", "Settings", 28.0, p.muted, p.hover, false).clicked() {
-                        self.settings = Some(Page::General);
-                    }
-                });
-            });
+            let (rect, resp) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Settings"));
+            let c = if resp.hovered() { p.text } else { p.muted };
+            icons::paint(ui.painter(), Rect::from_center_size(rect.left_center() + Vec2::new(8.0, 0.0), Vec2::splat(16.0)), "settings", c);
+            ui.painter().text(rect.left_center() + Vec2::new(26.0, 0.0), egui::Align2::LEFT_CENTER, "Settings", bold(14.0), p.text);
+            let total = format!("{}, {}", plural(self.vault.notes.len(), "note"), plural(self.vault.folders.len(), "folder"));
+            ui.painter().text(rect.right_center(), egui::Align2::RIGHT_CENTER, total, FontId::proportional(12.0), p.muted);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                self.settings = Some(Page::General);
+            }
         });
         let mut open: Option<(usize, bool)> = None;
         self.explorer(ui, &mut open);
@@ -146,6 +113,10 @@ impl App {
     }
 
     pub fn vault_name(&self) -> String {
+        let path = self.vault.root.display().to_string();
+        if let Some(n) = self.set.names.iter().find(|n| n.0 == path) {
+            return n.1.clone();
+        }
         self.vault.root.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "Vault".into())
     }
 
@@ -220,38 +191,37 @@ impl App {
                     self.set_loc(Loc::Folder(par));
                 }
             }
-            ui.horizontal(|ui| {
-                let title = here.as_deref().map(|f| self.loc_name(f)).unwrap_or_else(|| "Bookmarks".into());
-                ui.scope(|ui| {
-                    ui.set_max_width(ui.available_width() - 144.0);
-                    ui.add(egui::Label::new(RichText::new(title).font(bold(14.0)).color(p.text)).truncate());
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    if icons::button(ui, "square-pen", "Add new note", 24.0, accent(), p.hover, false).clicked() {
-                        self.new_note();
-                    }
-                    if icons::button(ui, "folder-plus", "Add new folder", 24.0, accent(), p.hover, false).clicked() {
-                        match self.vault.create_folder(here.as_deref().unwrap_or(""), "Untitled") {
-                            Ok(f) => self.highlight = Some((f, Instant::now())),
-                            Err(e) => self.status = format!("Couldn't create folder: {e}"),
-                        }
-                    }
-                    if self.current.is_some() && icons::button(ui, "crosshair", "Reveal active file", 24.0, accent(), p.hover, false).clicked() {
-                        self.reveal();
-                    }
-                    if !top && icons::button(ui, "house", "Back to the top", 24.0, accent(), p.hover, false).clicked() {
-                        self.set_loc(Loc::Folder(String::new()));
-                    }
-                    if here.is_some() && icons::button(ui, "arrow-up-down", "Arrange by hand", 24.0, accent(), p.hover, self.arranging).clicked() {
-                        self.arranging = !self.arranging;
-                    }
-                });
-            });
-            let sub = [(folders, "folder"), (entries.len() - folders, "note")].iter().filter(|x| x.0 > 0).map(|x| plural(x.0, x.1)).collect::<Vec<_>>().join(", ");
-            if !sub.is_empty() {
-                ui.label(RichText::new(sub).size(11.0).color(p.faint));
+            let title = here.as_deref().map(|f| self.loc_name(f)).unwrap_or_else(|| "Bookmarks".into());
+            let title = RichText::new(title).font(bold(21.0)).color(p.text);
+            if !top {
+                ui.add(egui::Label::new(title).truncate());
+            } else if ui.add(egui::Button::new(title).frame(false).truncate()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Rename").clicked() {
+                self.ask_vault_name();
             }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if icons::button(ui, "square-pen", "Add new note", 24.0, accent(), p.hover, false).clicked() {
+                    self.new_note();
+                }
+                if icons::button(ui, "folder-plus", "Add new folder", 24.0, accent(), p.hover, false).clicked() {
+                    match self.vault.create_folder(here.as_deref().unwrap_or(""), "Untitled") {
+                        Ok(f) => self.highlight = Some((f, Instant::now())),
+                        Err(e) => self.status = format!("Couldn't create folder: {e}"),
+                    }
+                }
+                if icons::button(ui, "dice", "Open random note", 24.0, accent(), p.hover, false).clicked() {
+                    self.random_note();
+                }
+                if here.is_some() && icons::button(ui, "arrow-up-down", "Arrange by hand", 24.0, accent(), p.hover, self.arranging).clicked() {
+                    self.arranging = !self.arranging;
+                }
+                if self.current.is_some() && icons::button(ui, "crosshair", "Reveal active file", 24.0, accent(), p.hover, false).clicked() {
+                    self.reveal();
+                }
+                if !top && icons::button(ui, "house", "Back to the top", 24.0, accent(), p.hover, false).clicked() {
+                    self.set_loc(Loc::Folder(String::new()));
+                }
+            });
             if arranging {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Drag to arrange").size(12.0).color(p.muted));
@@ -481,63 +451,6 @@ impl App {
         }
     }
 
-    /// Editing Toolbar: the vault's buttons spread evenly over the width of the note.
-    pub fn toolbar(&mut self, ui: &mut egui::Ui) {
-        let p = pal();
-        let mut run: Option<&'static str> = None;
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let tools: Vec<&editor::Tool> = editor::TOOLBAR.iter().filter(|t| !self.set.toolbar_hidden.iter().any(|h| h == t.id())).collect();
-            let gap = (ui.available_width() / tools.len().max(1) as f32 - BTN).max(0.0);
-            ui.add_space(gap / 2.0);
-            for t in tools {
-                let (icon, label) = match t {
-                    editor::Tool::One(id) => {
-                        let c = editor::find(id).unwrap();
-                        (if *id == "app:toggle-mode" { "scan-eye" } else { c.icon }, t.label())
-                    }
-                    editor::Tool::Menu(icon, label, _) => (*icon, *label),
-                };
-                let r = icons::button(ui, icon, label, BTN, p.text, p.hover, icon == "paintbrush" && self.brush.is_some());
-                let under = |c: &str| {
-                    ui.painter().hline(r.rect.center().x - 7.0..=r.rect.center().x + 7.0, r.rect.center().y + 8.5, Stroke::new(2.0, graphs::color(c).unwrap()));
-                };
-                match t {
-                    editor::Tool::One(id) => {
-                        match *id {
-                            "font-color" => under(editor::FONT_COLOR),
-                            "bg-color" => under(editor::BG_COLOR),
-                            _ => {}
-                        }
-                        if r.clicked() {
-                            run = Some(id);
-                        }
-                    }
-                    editor::Tool::Menu(_, _, items) => {
-                        let c = r.rect.right_center() + Vec2::new(0.0, 4.0);
-                        ui.painter().add(egui::Shape::convex_polygon(vec![c, c + Vec2::new(5.0, 0.0), c + Vec2::new(2.5, 2.5)], p.faint, Stroke::NONE));
-                        egui::Popup::menu(&r).show(|ui| {
-                            ui.set_min_width(220.0);
-                            for id in items.iter() {
-                                if let Some(h) = id.strip_prefix('-') {
-                                    ui.separator();
-                                    ui.label(RichText::new(h).size(11.0).color(p.faint));
-                                } else if command_row(ui, editor::find(id).unwrap(), false, &p).clicked() {
-                                    run = Some(id);
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                }
-                ui.add_space(gap);
-            }
-        });
-        if let Some(id) = run {
-            let ctx = ui.ctx().clone();
-            self.run(&ctx, id);
-        }
-    }
 }
 
 /// Search box at the top of the explorer and the settings.

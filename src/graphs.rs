@@ -1,9 +1,11 @@
 //! The drawings of the person's "Obsidian Graphs" plugin (pie, scale, grid, Venn, nested circles, radar), Color Palette
 //! (`palette`) and Thumbnails (`vid`). `blocks` draws the frame around the graphs and their editors. Layout numbers come from the plugin's own code; see MECHANICS.md.
 
+use crate::pictures::{self, Pic, Source};
+use crate::player::{youtube, Player};
 use crate::yaml::{number, Y};
 use crate::{accent, icons, Pal};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Shape, Stroke, Vec2};
 
 /// Graph area in the plugin's mockup units.
 pub const W: f32 = 1702.8;
@@ -754,50 +756,102 @@ pub fn radar(ui: &mut egui::Ui, p: &Pal, y: &mut Y, k: f32, edit: Option<usize>)
 
 // ---------------------------------------------------------------- Color Palette and Thumbnails
 
-pub fn palette_colors(src: &str) -> Vec<(String, Color32)> {
+/// The colors in a palette block: where each is written, its name and itself.
+pub fn palette_colors(src: &str) -> Vec<(std::ops::Range<usize>, String, Color32)> {
     src.split(|c: char| c == ',' || c == '\n' || c == ' ' || c == ';' || c == '-')
         .filter_map(|w| {
             let w = w.trim().trim_matches(|c| c == '"' || c == '\'');
             let hex = if w.starts_with('#') { w.to_string() } else if w.len() == 6 && w.chars().all(|c| c.is_ascii_hexdigit()) { format!("#{w}") } else { return None };
-            color(&hex).map(|c| (hex.to_uppercase(), c))
+            let at = w.as_ptr() as usize - src.as_ptr() as usize;
+            color(&hex).map(|c| (at..at + w.len(), hex.to_uppercase(), c))
         })
         .collect()
 }
 
-pub fn palette(ui: &mut egui::Ui, p: &Pal, src: &str) {
+/// Draws the colors. A click on a color's code copies it. `edit`: with a pencil on each color to change it; returns the new text.
+pub fn palette(ui: &mut egui::Ui, p: &Pal, src: &str, edit: bool) -> Option<String> {
     let cols = palette_colors(src);
     if cols.is_empty() {
-        return empty(ui, p, "No colors. List hex codes like #ff8800, #3366ff.");
+        empty(ui, p, "No colors. List hex codes like #ff8800, #3366ff.");
+        return None;
     }
+    let mut new = None;
     ui.add_space(4.0);
     let w = ui.available_width() / cols.len() as f32;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), egui::Sense::click());
-    let pa = ui.painter();
-    let hover = resp.hover_pos();
-    for (i, (hex, c)) in cols.iter().enumerate() {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), egui::Sense::hover());
+    let now = ui.input(|i| i.time);
+    for (i, (at, hex, c)) in cols.iter().enumerate() {
         let r = Rect::from_min_size(rect.min + Vec2::new(i as f32 * w, 0.0), Vec2::new(w, rect.height()));
         let corner = if cols.len() == 1 { egui::CornerRadius::same(8) } else if i == 0 { egui::CornerRadius { nw: 8, sw: 8, ..Default::default() } } else if i + 1 == cols.len() { egui::CornerRadius { ne: 8, se: 8, ..Default::default() } } else { egui::CornerRadius::ZERO };
-        pa.rect_filled(r, corner, *c);
-        pa.text(r.center_bottom() - Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, hex, FontId::monospace(12.0), contrast(*c));
-        if hover.is_some_and(|h| r.contains(h)) && resp.clicked() {
+        ui.painter().rect_filled(r, corner, *c);
+        let ink = contrast(*c);
+        let hover = |ui: &egui::Ui, b: Rect, resp: &egui::Response| if resp.hovered() { _ = ui.painter().rect_filled(b, 4.0, ink.gamma_multiply(0.2)) };
+        let b = Rect::from_center_size(r.center_bottom() - Vec2::new(0.0, 14.0), Vec2::new((w - 2.0).min(72.0), 22.0));
+        let id = ui.scope_id().with(("hex", i));
+        let resp = ui.interact(b, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        hover(ui, b, &resp);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Copy {hex}")));
+        if resp.clicked() {
             ui.ctx().copy_text(hex.clone());
+            ui.data_mut(|d| d.insert_temp(id, now));
+        }
+        let copied = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|t| now - t < 1.2);
+        if copied {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        ui.painter().text(b.center(), Align2::CENTER_CENTER, if copied { "Copied" } else { hex }, FontId::monospace(12.0), ink);
+        resp.on_hover_text("Copy to clipboard");
+        if edit {
+            let b = Rect::from_center_size(r.center(), Vec2::splat(30.0_f32.min(w)));
+            let resp = ui.interact(b, ui.scope_id().with(("pencil", i)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            hover(ui, b, &resp);
+            crate::icons::paint(ui.painter(), b.shrink(b.width() * 0.2), "pencil", ink);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Change {hex}")));
+            let mut c = *c;
+            egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                if egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque) {
+                    let hash = if src[at.clone()].starts_with('#') { "#" } else { "" };
+                    new = Some(format!("{}{hash}{:02x}{:02x}{:02x}{}", &src[..at.start], c.r(), c.g(), c.b(), &src[at.end..]));
+                }
+            });
+            resp.on_hover_text("Change this color");
         }
     }
     ui.add_space(4.0);
+    new
 }
 
-pub fn video(ui: &mut egui::Ui, p: &Pal, src: &str) {
+pub fn video(ui: &mut egui::Ui, p: &Pal, src: &str, note: &str, player: &mut Player) {
     let url = src.lines().map(str::trim).find(|l| l.starts_with("http")).unwrap_or("").to_string();
+    let title = src.lines().find_map(|l| l.trim().strip_prefix("Title:")).map(str::trim).filter(|t| !t.is_empty()).unwrap_or(if url.is_empty() { "No video link" } else { &url });
+    let id = youtube(&url);
     ui.add_space(4.0);
-    let w = ui.available_width().min(480.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, w * 9.0 / 16.0 + 28.0), egui::Sense::click());
-    let pic = Rect::from_min_size(rect.min, Vec2::new(w, w * 9.0 / 16.0));
+    let w = ui.available_width().min(640.0);
+    let (pic, resp) = ui.allocate_exact_size(Vec2::new(w, (w * 9.0 / 16.0).round()), egui::Sense::click());
     let pa = ui.painter();
     pa.rect_filled(pic, 8.0, mix(p.panel, accent(), 0.25));
-    pa.circle_filled(pic.center(), 30.0, Color32::from_black_alpha(150));
+    if let Some(Pic::Ready(t)) = id.clone().map(|id| pictures::get(ui.ctx(), Source::Video(id), 480, false)) {
+        // YouTube's picture is 4:3, with black bars above and below.
+        egui::Image::new((t.id(), pic.size())).uv(Rect::from_min_max(Pos2::new(0.0, 0.125), Pos2::new(1.0, 0.875))).corner_radius(8.0).paint_at(ui, pic);
+    }
+    pa.circle_filled(pic.center(), 30.0, Color32::from_black_alpha(if resp.hovered() { 210 } else { 150 }));
     icons::paint(pa, Rect::from_center_size(pic.center() + Vec2::new(3.0, 0.0), Vec2::splat(30.0)), "play", Color32::WHITE);
-    pa.text(Pos2::new(rect.left() + 4.0, pic.bottom() + 14.0), Align2::LEFT_CENTER, if url.is_empty() { "No video link" } else { &url }, FontId::proportional(12.0), p.muted);
-    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !url.is_empty() {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Play {title}")));
+    let clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    let name = ui.add(egui::Label::new(RichText::new(title).size(13.0).color(p.muted)).truncate().sense(egui::Sense::click()));
+    let browser = name.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open in the browser").clicked();
+    if let Some(id) = id {
+        let this = Some((note.to_string(), id));
+        if clicked {
+            player.playing = this.clone();
+        }
+        if player.playing == this {
+            player.at = Some((pic, pic.intersect(ui.clip_rect())));
+        }
+    } else if clicked && !url.is_empty() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+    }
+    if browser && !url.is_empty() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
     }
     ui.add_space(4.0);
@@ -819,6 +873,7 @@ mod tests {
             let (a, b) = e.span(e.cy).unwrap();
             assert!(e.inside((a + b) / 2.0, e.cy) && !e.inside(a - 1.0, e.cy) && !e.inside(b + 1.0, e.cy));
         }
-        assert_eq!(palette_colors("#fff, 00ff00\n#123456").len(), 3);
+        let src = "#fff, 00ff00\n'#123456'";
+        assert_eq!(palette_colors(src).into_iter().map(|c| &src[c.0]).collect::<Vec<_>>(), ["#fff", "00ff00", "#123456"]);
     }
 }

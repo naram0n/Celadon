@@ -146,7 +146,7 @@ Stars :lucide-star: goals :lucide-goal: and ideas :lucide-lightbulb: draw as ico
 
 ## Also working
 - [x] The explorer with search, bookmarks and reveal active file, in the left sidebar
-- [x] Light and dark mode, random note and readable line length in the ribbon
+- [x] Light and dark mode, readable line length and commands in the toolbar
 - [x] Custom Note Width: the slider in the status bar
 - [x] Bionic Reading bolds the start of each word
 - [x] URL into selection, open tab settings, and a pointer that hides while you type

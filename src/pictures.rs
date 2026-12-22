@@ -10,6 +10,8 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 pub enum Source {
     /// A file name on the game's wiki. Downloaded once, then kept on this computer.
     Wiki(String),
+    /// The picture of a YouTube video, by the video's id. Downloaded once, too.
+    Video(String),
     File(PathBuf),
 }
 
@@ -80,14 +82,9 @@ fn load((source, max, gray): &Key) -> Option<ColorImage> {
         Source::File(p) => p.clone(),
         Source::Wiki(file) => {
             let name = escaped(file);
-            let dir = app_dir()?.join("wiki-images");
-            let path = dir.join(&name);
-            if !path.exists() {
-                std::fs::create_dir_all(&dir).ok()?;
-                download(&format!("https://wiki.warframe.com/images/{name}"), &dir.join(format!("{name}.{max}{gray}.part")), &path)?;
-            }
-            path
+            kept("wiki-images", &format!("https://wiki.warframe.com/images/{name}"), &name, &format!("{name}.{max}{gray}.part"))?
         }
+        Source::Video(id) => kept("video-images", &format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"), &format!("{id}.jpg"), &format!("{id}.part"))?,
     };
     // By content, not by name: a ".png" is sometimes a renamed JPEG.
     let img = image::load_from_memory(&std::fs::read(path).ok()?).ok()?;
@@ -102,6 +99,17 @@ fn load((source, max, gray): &Key) -> Option<ColorImage> {
         }
     }
     Some(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img))
+}
+
+/// A picture from the web: the copy in `folder` on this computer, downloaded the first time.
+fn kept(folder: &str, url: &str, name: &str, part: &str) -> Option<PathBuf> {
+    let dir = app_dir()?.join(folder);
+    let path = dir.join(name);
+    if !path.exists() {
+        std::fs::create_dir_all(&dir).ok()?;
+        download(url, &dir.join(part), &path)?;
+    }
+    Some(path)
 }
 
 /// Windows, macOS and most Linux systems come with curl, so the app needs no network code of its own.
