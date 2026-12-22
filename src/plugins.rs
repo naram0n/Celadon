@@ -19,18 +19,16 @@ pub const NATIVE: &[(&str, &str)] = &[
     ("editing-toolbar", "The toolbar above notes: formatting, headings, text tools, lists and alignment."),
     ("obsidian-graphs", "Pie, scale, grid, Venn, nested circle and radar graphs, Sankey diagrams and Warframe builds in code blocks."),
     ("cmdr", "The right-click menu while editing: List to Table, Bold, Italic, Insert table."),
-    ("home-tab", "New tabs open a Home tab with a search box."),
-    ("improved-random-note", "Ribbon button that opens a random note."),
     ("custom-note-width", "Note width slider in the status bar, kept per note."),
     ("url-into-selection", "Pasting a web link over selected text makes a Markdown link."),
     ("open-tab-settings", "No duplicate tabs; new tabs open next to the current one."),
     ("color-palette", "palette code blocks show color swatches (click to copy)."),
     ("obsidian-icon-shortcodes", ":lucide-star: style shortcodes draw icons in reading view."),
-    ("custom-sidebar-icons", "Colored folder and note icons in the explorer, read from the vault's settings."),
+    ("custom-sidebar-icons", "Icons and colors for folders and notes in the explorer: right-click one to change it. Starts with the vault's own."),
 ];
 
 /// Plugins whose features are simply part of this app now (and Hider, which is gone), so they are not listed as plugins.
-const BUILT_IN: [&str; 8] = ["mobile-explorer", "theme-toggle", "bionic-reading", "cursor-goaway", "reveal-active-file-button", "toggle-readable-line-length", "obsidian-thumbnails", "obsidian-hider"];
+const BUILT_IN: [&str; 10] = ["mobile-explorer", "home-tab", "improved-random-note", "theme-toggle", "bionic-reading", "cursor-goaway", "reveal-active-file-button", "toggle-readable-line-length", "obsidian-thumbnails", "obsidian-hider"];
 
 pub fn native(id: &str) -> Option<&'static str> {
     NATIVE.iter().find(|n| n.0 == id).map(|n| n.1)
@@ -63,14 +61,14 @@ fn data(vault: &Path, plugin: &str) -> Value {
     json(&vault.join(".obsidian").join("plugins").join(plugin).join("data.json")).unwrap_or_default()
 }
 
-/// Custom Sidebar Icons as set in the vault: folder path or note name -> (icon, color).
+/// Custom Sidebar Icons as set in the vault: path in the vault (notes with ".md") -> (icon, color).
 pub fn sidebar_icons(vault: &Path) -> HashMap<String, (String, Option<Color32>)> {
     let d = data(vault, "custom-sidebar-icons");
     let mut out = HashMap::new();
     for key in ["folders", "files"] {
         for (path, v) in d["fileExplorer"][key].as_object().into_iter().flatten() {
             let icon = v["icon"].as_str().unwrap_or("folder").to_string();
-            out.insert(path.trim_end_matches(".md").to_string(), (icon, v["color"].as_str().and_then(crate::graphs::color)));
+            out.insert(path.clone(), (icon, v["color"].as_str().and_then(crate::graphs::color)));
         }
     }
     out
@@ -100,7 +98,7 @@ mod tests {
         }
         let icons = sidebar_icons(&vault);
         assert_eq!(icons["A/B"], ("goal".to_string(), Some(Color32::from_rgb(255, 0, 0))));
-        assert_eq!(icons["N"], ("star".to_string(), None));
+        assert_eq!(icons["N.md"], ("star".to_string(), None));
         assert_eq!(note_widths(&vault), HashMap::from([("N".to_string(), 67.0)]));
         assert!(sidebar_icons(Path::new("nowhere")).is_empty());
         let known = installed(Path::new("nowhere"));

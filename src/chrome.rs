@@ -6,21 +6,20 @@ use crate::*;
 /// Size of the original's ribbon and toolbar icon buttons.
 const BTN: f32 = 30.0;
 
-/// A note or other file as the explorer lists it.
-struct Entry {
-    title: String,
-    folder: String,
-    ext: Option<String>,
-    modified: SystemTime,
+/// A folder, note or other file as the explorer lists it.
+pub struct Entry {
+    pub title: String,
     note: Option<usize>,
-    path: PathBuf,
+    /// Its path in the vault, if it is a folder.
+    pub folder: Option<String>,
+    pub path: PathBuf,
 }
 
-fn file_name(path: &str) -> &str {
+pub fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-fn parent(path: &str) -> &str {
+pub fn parent(path: &str) -> &str {
     path.rsplit_once('/').map(|x| x.0).unwrap_or("")
 }
 
@@ -28,6 +27,21 @@ fn parent(path: &str) -> &str {
 pub fn open_outside(path: &std::path::Path) -> std::io::Result<()> {
     let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     std::process::Command::new(opener).arg(path).spawn().map(|_| ())
+}
+
+/// Show a note or folder in the system's file explorer, selected.
+pub fn show_on_disk(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::metadata(path)?; // Explorer would open some other folder instead of saying so
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer wants the quotes around the path only, which `arg` can't do.
+        std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn().map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    return std::process::Command::new("open").arg("-R").arg(path).spawn().map(|_| ());
+    #[cfg(not(any(windows, target_os = "macos")))]
+    return open_outside(path.parent().unwrap_or(path));
 }
 
 impl App {
@@ -86,14 +100,14 @@ impl App {
         ui.add_space(4.0);
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
-            for (cmd, plugin) in RIBBON {
-                if (!plugin.is_empty() && !self.on(plugin)) || self.set.ribbon_hidden.iter().any(|h| h == cmd) {
+            for cmd in RIBBON {
+                if self.set.ribbon_hidden.iter().any(|h| h == cmd) {
                     continue;
                 }
                 let (icon, label) = match cmd {
                     "app:theme" => ("sun", "Toggle light and dark mode"),
                     "app:palette" => ("terminal", "Open command palette"),
-                    "app:random" => ("dice", "Open improved random note"),
+                    "app:random" => ("dice", "Open random note"),
                     _ => ("ruler", "Toggle readable line length"),
                 };
                 if icons::button(ui, icon, label, BTN, p.muted, p.hover, false).clicked() {
@@ -121,9 +135,6 @@ impl App {
                     if icons::button(ui, "settings", "Settings", 28.0, p.muted, p.hover, false).clicked() {
                         self.settings = Some(Page::General);
                     }
-                    if icons::button(ui, "help", "What each plugin does here", 28.0, p.muted, p.hover, false).clicked() {
-                        self.settings = Some(Page::Community);
-                    }
                 });
             });
         });
@@ -134,28 +145,12 @@ impl App {
         }
     }
 
-    fn vault_name(&self) -> String {
+    pub fn vault_name(&self) -> String {
         self.vault.root.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "Vault".into())
     }
 
     fn loc_name(&self, folder: &str) -> String {
         if folder.is_empty() { self.vault_name() } else { file_name(folder).to_string() }
-    }
-
-    /// Search box at the top of the explorer.
-    fn search_box(&mut self, ui: &mut egui::Ui, fill: Color32) {
-        let p = pal();
-        egui::Frame::new().fill(fill).corner_radius(6.0).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
-                icons::paint(ui.painter(), r, "search", p.faint);
-                let clear = if self.search.is_empty() { 0.0 } else { 24.0 };
-                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search notes...").frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_width(ui.available_width() - clear));
-                if clear > 0.0 && icons::button(ui, "x", "Clear search", 16.0, p.muted, p.hover, false).clicked() {
-                    self.search.clear();
-                }
-            });
-        });
     }
 
     /// Keep `self.hits` (note, first matching line) up to date with the search box.
@@ -168,35 +163,25 @@ impl App {
         }
     }
 
-    fn subfolders(&self, f: &str) -> Vec<String> {
-        self.vault.folders.iter().filter(|x| parent(x) == f).cloned().collect()
-    }
-
     /// Files that aren't notes, when they are to be shown.
-    fn other_files(&self) -> &[(String, SystemTime)] {
+    fn other_files(&self) -> &[String] {
         if self.set.is(F::AllFiles) { &self.vault.files } else { &[] }
     }
 
     fn note_entry(&self, i: usize) -> Entry {
         let n = &self.vault.notes[i];
-        Entry { title: n.title().into(), folder: n.folder().into(), ext: None, modified: n.modified, note: Some(i), path: n.path.clone() }
+        Entry { title: n.title().into(), note: Some(i), folder: None, path: n.path.clone() }
     }
 
-    /// Notes and other files in one folder by name.
-    fn entries(&self, folder: &str) -> Vec<Entry> {
+    /// What is in one folder: folders and then the rest, by name, or as arranged by hand.
+    pub fn entries(&self, folder: &str) -> Vec<Entry> {
         let notes = (0..self.vault.notes.len()).filter(|&i| self.vault.notes[i].folder() == folder).map(|i| self.note_entry(i));
-        let files = self.other_files().iter().filter(|(n, _)| parent(n) == folder).map(|(n, t)| {
-            let (stem, ext) = file_name(n).rsplit_once('.').unwrap_or((file_name(n), ""));
-            Entry { title: stem.into(), folder: folder.into(), ext: (!ext.is_empty()).then(|| ext.to_uppercase()), modified: *t, note: None, path: self.vault.root.join(n) }
-        });
-        let mut out: Vec<Entry> = notes.chain(files).collect();
+        let files = self.other_files().iter().filter(|n| parent(n) == folder).map(|n| Entry { title: file_name(n).into(), note: None, folder: None, path: self.vault.file(n) });
+        let folders = self.vault.folders.iter().filter(|f| parent(f) == folder).map(|f| Entry { title: file_name(f).into(), note: None, folder: Some(f.clone()), path: self.vault.file(f) });
+        let mut out: Vec<Entry> = folders.chain(notes).chain(files).collect();
         out.sort_by_key(|e| e.title.to_lowercase());
+        self.arrange(&mut out);
         out
-    }
-
-    /// Custom Sidebar Icons: the vault's own icon and color for a folder or note.
-    fn own_icon(&self, name: &str) -> Option<(&str, Color32)> {
-        self.icon_map.get(name).filter(|_| self.on("custom-sidebar-icons")).map(|(i, c)| (i.as_str(), c.unwrap_or(accent())))
     }
 
     /// Mobile Explorer: one folder at a time with a back link, cards for folders and notes, bookmarks, and a search box.
@@ -211,11 +196,15 @@ impl App {
             Loc::Bookmarks => None,
         };
         let top = here.as_deref() == Some("");
-        let folders = here.as_deref().map(|f| self.subfolders(f)).unwrap_or_default();
         let entries = match &here {
             Some(f) => self.entries(f),
             None => self.bookmarks().into_iter().map(|i| self.note_entry(i)).collect(),
         };
+        let folders = entries.iter().filter(|e| e.folder.is_some()).count();
+        // Paths of the rows, which is what an order made by hand is kept as.
+        let paths: Vec<String> = entries.iter().map(|e| e.path.display().to_string()).collect();
+        let arranging = self.arranging && here.is_some() && self.search.trim().is_empty();
+        let mut arranged: Option<Vec<String>> = None;
         let mut mark: Option<usize> = None;
         egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 10, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -234,15 +223,15 @@ impl App {
             ui.horizontal(|ui| {
                 let title = here.as_deref().map(|f| self.loc_name(f)).unwrap_or_else(|| "Bookmarks".into());
                 ui.scope(|ui| {
-                    ui.set_max_width(ui.available_width() - 118.0);
+                    ui.set_max_width(ui.available_width() - 144.0);
                     ui.add(egui::Label::new(RichText::new(title).font(bold(14.0)).color(p.text)).truncate());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if icons::button(ui, "square-pen", "New note", 24.0, accent(), p.hover, false).clicked() {
+                    if icons::button(ui, "square-pen", "Add new note", 24.0, accent(), p.hover, false).clicked() {
                         self.new_note();
                     }
-                    if icons::button(ui, "folder-plus", "New folder", 24.0, accent(), p.hover, false).clicked() {
+                    if icons::button(ui, "folder-plus", "Add new folder", 24.0, accent(), p.hover, false).clicked() {
                         match self.vault.create_folder(here.as_deref().unwrap_or(""), "Untitled") {
                             Ok(f) => self.highlight = Some((f, Instant::now())),
                             Err(e) => self.status = format!("Couldn't create folder: {e}"),
@@ -254,14 +243,31 @@ impl App {
                     if !top && icons::button(ui, "house", "Back to the top", 24.0, accent(), p.hover, false).clicked() {
                         self.set_loc(Loc::Folder(String::new()));
                     }
+                    if here.is_some() && icons::button(ui, "arrow-up-down", "Arrange by hand", 24.0, accent(), p.hover, self.arranging).clicked() {
+                        self.arranging = !self.arranging;
+                    }
                 });
             });
-            let sub = [(folders.len(), "folder"), (entries.len(), "note")].iter().filter(|x| x.0 > 0).map(|x| plural(x.0, x.1)).collect::<Vec<_>>().join(", ");
+            let sub = [(folders, "folder"), (entries.len() - folders, "note")].iter().filter(|x| x.0 > 0).map(|x| plural(x.0, x.1)).collect::<Vec<_>>().join(", ");
             if !sub.is_empty() {
                 ui.label(RichText::new(sub).size(11.0).color(p.faint));
             }
+            if arranging {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Drag to arrange").size(12.0).color(p.muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Done").clicked() {
+                            self.arranging = false;
+                        }
+                        if self.set.order.iter().any(|o| paths.contains(o)) && ui.button("Reset to A-Z").clicked() {
+                            self.set.order.retain(|o| !paths.contains(o));
+                            self.save_settings();
+                        }
+                    });
+                });
+            }
             ui.add_space(4.0);
-            self.search_box(ui, p.panel);
+            search_box(ui, &mut self.search, "Search notes...", p.panel);
         });
         // Mouse back/forward buttons move through explorer history, like the plugin.
         let (b, f) = ui.input(|i| (i.pointer.button_clicked(egui::PointerButton::Extra1), i.pointer.button_clicked(egui::PointerButton::Extra2)));
@@ -281,6 +287,15 @@ impl App {
         }
         let mut go: Option<Loc> = None;
         let mut outside: Option<PathBuf> = None;
+        // What was picked in a row's right-click menu. A cell, because search results and rows both set it.
+        let act = std::cell::Cell::new(None);
+        let menu = |r: &egui::Response, name: &str, folder: bool| {
+            r.context_menu(|ui| {
+                if let Some(a) = self.item_menu(ui, folder) {
+                    act.set(Some((a, name.to_string(), folder)));
+                }
+            });
+        };
         egui::ScrollArea::vertical().id_salt(("explorer", &here, q.is_empty())).auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 24 }).show(ui, |ui| {
                 if !q.is_empty() {
@@ -293,24 +308,44 @@ impl App {
                         let n = &self.vault.notes[*i];
                         let folder = self.loc_name(n.folder());
                         let meta = if line.is_empty() { folder } else { format!("{folder}  ·  {line}") };
-                        let r = item(ui, self.own_icon(&n.name), n.title(), Some(&meta), None, false, &p);
+                        let r = item(ui, self.own_icon(&n.name, false), n.title(), self.text_color(&n.path.display().to_string(), false), Some(&meta), None, false, &p);
                         if r.clicked() || r.middle_clicked() {
                             *open = Some((*i, ctrl || r.middle_clicked()));
                         }
+                        menu(&r, &n.name, false);
                     });
                     return;
                 }
-                let mut entry = |ui: &mut egui::Ui, e: &Entry, with_folder: bool| {
-                    let mut meta = vec![short_date(e.modified)];
-                    meta.extend(e.ext.clone());
-                    if with_folder {
-                        meta.push(self.loc_name(&e.folder));
-                    }
-                    let lit = e.note.is_some_and(|i| flash.as_deref() == Some(self.vault.notes[i].name.as_str()));
-                    let own = e.note.and_then(|i| self.own_icon(&self.vault.notes[i].name));
-                    let r = item(ui, own, &e.title, Some(&meta.join("  ·  ")), None, lit, &p);
+                if top && self.set.is(F::Bookmarks) {
+                    cards(ui, 1, |ui, _| {
+                        if item(ui, Some(("bookmark", accent())), "Bookmarks", p.text, None, Some(self.bookmarks().len()), false, &p).clicked() {
+                            go = Some(Loc::Bookmarks);
+                        }
+                    });
+                }
+                let row = |ui: &mut egui::Ui, k: usize, count: Option<usize>, lit: bool| {
+                    let e = &entries[k];
+                    let icon = match &e.folder {
+                        Some(f) => Some(self.own_icon(f, true).unwrap_or(("folder-open", accent()))),
+                        None => e.note.and_then(|i| self.own_icon(&self.vault.notes[i].name, false)),
+                    };
+                    item(ui, icon, &e.title, self.text_color(&paths[k], e.folder.is_some()), None, count, lit, &p)
+                };
+                let mut entry = |ui: &mut egui::Ui, k: usize| {
+                    let e = &entries[k];
+                    let name = e.folder.as_deref().or(e.note.map(|i| self.vault.notes[i].name.as_str()));
+                    let lit = name.is_some() && name == flash.as_deref();
+                    let inside = e.folder.as_ref().filter(|_| !arranging).map(|f| self.vault.folders.iter().filter(|x| parent(x) == f).count() + self.vault.notes.iter().filter(|n| n.folder() == f).count() + self.other_files().iter().filter(|n| parent(n) == f).count());
+                    let r = row(ui, k, inside, lit);
                     if lit {
                         r.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if let Some(f) = &e.folder {
+                        if r.clicked() {
+                            go = Some(Loc::Folder(f.clone()));
+                        }
+                        menu(&r, f, true);
+                        return r;
                     }
                     if let Some(i) = e.note {
                         r.context_menu(|ui| {
@@ -320,6 +355,9 @@ impl App {
                             if self.set.is(F::Bookmarks) && ui.button(if self.bookmarked(i) { "Remove bookmark" } else { "Bookmark" }).clicked() {
                                 mark = Some(i);
                             }
+                            if let Some(a) = self.item_menu(ui, false) {
+                                act.set(Some((a, self.vault.notes[i].name.clone(), false)));
+                            }
                         });
                     }
                     if r.clicked() || r.middle_clicked() {
@@ -328,48 +366,52 @@ impl App {
                             None => outside = Some(e.path.clone()),
                         }
                     }
+                    r
                 };
                 if here.is_none() {
                     if entries.is_empty() {
                         ui.label(RichText::new("No bookmarks yet. Right-click a note, or use the menu at the top right of an open one.").size(12.0).color(p.faint));
                         return;
                     }
-                    cards(ui, entries.len(), |ui, k| entry(ui, &entries[k], true));
+                    cards(ui, entries.len(), |ui, k| {
+                        entry(ui, k);
+                    });
                     return;
                 }
-                if top && self.set.is(F::Bookmarks) {
-                    cards(ui, 1, |ui, _| {
-                        if item(ui, Some(("bookmark", accent())), "Bookmarks", None, Some(self.bookmarks().len()), false, &p).clicked() {
-                            go = Some(Loc::Bookmarks);
-                        }
-                    });
-                }
-                if folders.is_empty() && entries.is_empty() {
+                if entries.is_empty() {
                     ui.add_space(20.0);
                     ui.vertical_centered(|ui| ui.label(RichText::new("No items").size(12.0).color(p.faint)));
-                }
-                if !folders.is_empty() {
-                    if !entries.is_empty() {
-                        section_label(ui, "FOLDERS");
-                    }
-                    cards(ui, folders.len(), |ui, k| {
-                        let f = &folders[k];
-                        let inside = self.vault.folders.iter().filter(|x| parent(x) == f).count() + self.vault.notes.iter().filter(|n| n.folder() == f).count() + self.other_files().iter().filter(|(n, _)| parent(n) == f).count();
-                        if item(ui, Some(self.own_icon(f).unwrap_or(("folder-open", accent()))), file_name(f), None, Some(inside), flash.as_deref() == Some(f.as_str()), &p).clicked() {
-                            go = Some(Loc::Folder(f.clone()));
-                        }
+                } else if arranging {
+                    let mut rows = Vec::new();
+                    cards(ui, entries.len(), |ui, k| rows.push(entry(ui, k)));
+                    arranged = drag_rows(ui, &rows, &paths, &p, |ui, k| {
+                        row(ui, k, None, false);
                     });
-                }
-                if !entries.is_empty() {
-                    if !folders.is_empty() {
-                        section_label(ui, "NOTES");
+                } else if folders == 0 || folders == entries.len() || entries[..folders].iter().any(|e| e.folder.is_none()) {
+                    // One kind only, or arranged so that they are mixed.
+                    cards(ui, entries.len(), |ui, k| {
+                        entry(ui, k);
+                    });
+                } else {
+                    for (label, from, n) in [("FOLDERS", 0, folders), ("NOTES", folders, entries.len() - folders)] {
+                        section_label(ui, label);
+                        cards(ui, n, |ui, k| {
+                            entry(ui, from + k);
+                        });
                     }
-                    cards(ui, entries.len(), |ui, k| entry(ui, &entries[k], false));
                 }
             });
         });
         if let Some(l) = go {
             self.set_loc(l);
+        }
+        if let Some(list) = arranged {
+            self.set.order.retain(|o| !list.contains(o));
+            self.set.order.extend(list);
+            self.save_settings();
+        }
+        if let Some((a, name, folder)) = act.take() {
+            self.act(a, name, folder);
         }
         if let Some(i) = mark {
             self.bookmark(i);
@@ -498,6 +540,22 @@ impl App {
     }
 }
 
+/// Search box at the top of the explorer and the settings.
+pub fn search_box(ui: &mut egui::Ui, query: &mut String, hint: &str, fill: Color32) {
+    let p = pal();
+    egui::Frame::new().fill(fill).corner_radius(6.0).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
+            icons::paint(ui.painter(), r, "search", p.faint);
+            let clear = if query.is_empty() { 0.0 } else { 24.0 };
+            ui.add(egui::TextEdit::singleline(query).hint_text(hint).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_width(ui.available_width() - clear));
+            if clear > 0.0 && icons::button(ui, "x", "Clear search", 16.0, p.muted, p.hover, false).clicked() {
+                query.clear();
+            }
+        });
+    });
+}
+
 fn section_label(ui: &mut egui::Ui, t: &str) {
     ui.add_space(8.0);
     ui.label(RichText::new(t).font(bold(11.0)).color(pal().faint));
@@ -520,8 +578,55 @@ fn cards(ui: &mut egui::Ui, n: usize, mut row: impl FnMut(&mut egui::Ui, usize))
     ui.add_space(4.0);
 }
 
+/// Lets the rows of a list be dragged to another place in it. Returns `paths`, one per row, in the new order after a drop.
+/// `draw` draws a row, for the copy of it that follows the mouse.
+fn drag_rows(ui: &mut egui::Ui, rows: &[egui::Response], paths: &[String], p: &Pal, draw: impl FnOnce(&mut egui::Ui, usize)) -> Option<Vec<String>> {
+    let mut from = None;
+    for (k, r) in rows.iter().enumerate() {
+        let r = r.interact(egui::Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
+        if ui.is_rect_visible(r.rect) {
+            let grip = Rect::from_center_size(Pos2::new(r.rect.right() - 14.0, r.rect.center().y), Vec2::splat(14.0));
+            // Over the end of a long name.
+            ui.painter().rect_filled(grip.expand(3.0), 0.0, if r.hovered() { p.hover } else { p.panel });
+            icons::paint(ui.painter(), grip, "grip-vertical", p.faint);
+        }
+        if r.dragged() || r.drag_stopped() {
+            from = Some((k, r.drag_stopped()));
+        }
+    }
+    let (from, dropped) = from?;
+    let at = ui.ctx().pointer_latest_pos()?;
+    let to = rows.iter().filter(|r| r.rect.center().y < at.y).count();
+    if dropped {
+        let mut new = paths.to_vec();
+        let moved = new.remove(from);
+        new.insert(if to > from { to - 1 } else { to }, moved);
+        return (new != paths).then_some(new);
+    }
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    let was = rows[from].rect;
+    // Its old place fades; a line with a knob shows the new one.
+    ui.painter().rect_filled(was, 6.0, p.bg.gamma_multiply(0.7));
+    let y = rows.get(to).map_or_else(|| rows[rows.len() - 1].rect.bottom(), |r| r.rect.top());
+    ui.painter().hline(was.x_range(), y, Stroke::new(4.0, accent()));
+    ui.painter().circle(Pos2::new(was.left() + 2.0, y), 6.0, p.bg, Stroke::new(3.0, accent()));
+    let moved = at.x - ui.input(|i| i.pointer.press_origin()).unwrap_or(at).x;
+    let ghost = egui::Area::new(egui::Id::unique("drag-ghost")).order(egui::Order::Tooltip).interactable(false).fixed_pos(Pos2::new(was.left() + moved, at.y - was.height() / 2.0));
+    ghost.show(ui.ctx(), |ui| {
+        ui.set_opacity(0.9);
+        egui::Frame::new().fill(p.hover).stroke(Stroke::new(1.5, accent())).corner_radius(6.0).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
+            ui.set_width(was.width());
+            draw(ui, from);
+        });
+    });
+    // Near the top or bottom of the list it scrolls along.
+    ui.scroll_to_rect(Rect::from_center_size(at, Vec2::new(1.0, 60.0)), None);
+    ui.ctx().request_repaint();
+    None
+}
+
 /// One explorer row: icon, name, meta line, count with an arrow (folders). `lit` is the reveal flash.
-fn item(ui: &mut egui::Ui, icon: Option<(&str, Color32)>, name: &str, meta: Option<&str>, count: Option<usize>, lit: bool, p: &Pal) -> egui::Response {
+pub fn item(ui: &mut egui::Ui, icon: Option<(&str, Color32)>, name: &str, color: Color32, meta: Option<&str>, count: Option<usize>, lit: bool, p: &Pal) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), if meta.is_some() { 40.0 } else { 32.0 }), egui::Sense::click());
     if !ui.is_rect_visible(rect) {
         return resp;
@@ -530,8 +635,8 @@ fn item(ui: &mut egui::Ui, icon: Option<(&str, Color32)>, name: &str, meta: Opti
         ui.painter().rect_filled(rect, 6.0, p.hover);
     }
     let mut x = rect.left() + 10.0;
-    if let Some((ic, color)) = icon {
-        icons::paint(ui.painter(), Rect::from_center_size(Pos2::new(x + 9.0, rect.center().y), Vec2::splat(14.0)), ic, color);
+    if let Some((ic, tint)) = icon {
+        icons::paint(ui.painter(), Rect::from_center_size(Pos2::new(x + 9.0, rect.center().y), Vec2::splat(14.0)), ic, tint);
         x += 24.0;
     }
     let mut right = rect.right() - 10.0;
@@ -542,7 +647,7 @@ fn item(ui: &mut egui::Ui, icon: Option<(&str, Color32)>, name: &str, meta: Opti
     }
     let clip = ui.painter().with_clip_rect(rect.intersect(Rect::everything_left_of(right)).intersect(ui.clip_rect()));
     let name_y = rect.center().y - if meta.is_some() { 8.0 } else { 0.0 };
-    clip.text(Pos2::new(x, name_y), egui::Align2::LEFT_CENTER, name, FontId::proportional(13.0), p.text);
+    clip.text(Pos2::new(x, name_y), egui::Align2::LEFT_CENTER, name, FontId::proportional(13.0), color);
     if let Some(m) = meta {
         clip.text(Pos2::new(x, rect.center().y + 9.0), egui::Align2::LEFT_CENTER, m, FontId::proportional(11.0), p.faint);
     }

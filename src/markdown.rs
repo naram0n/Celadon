@@ -204,6 +204,170 @@ pub fn render(ui: &mut egui::Ui, text: &str, o: &Md, clicked: &mut Option<String
     }
 }
 
+/// Live Preview for the text being typed in: it stays formatted, and its marks (`**`, `# `, `[[ ]]`, …) only show where
+/// the cursor or selection `sel` (characters) touches them, like the original. Hidden marks are still in the text.
+pub fn live_job(text: &str, body: f32, sel: Option<(usize, usize)>, bionic: Option<f32>) -> egui::text::LayoutJob {
+    #[derive(Clone, Copy, PartialEq)]
+    struct S {
+        size: f32,
+        bold: bool,
+        italic: bool,
+        strike: bool,
+        code: bool,
+        hl: bool,
+        under: bool,
+        color: Color32,
+        hide: bool,
+    }
+    let p = pal();
+    let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(b, _)| b);
+    let (sa, sb) = sel.map_or((usize::MAX, 0), |(a, b)| (byte(a), byte(b)));
+    let near = |r: &Range<usize>| sa <= r.end && sb >= r.start;
+    let mut st = vec![S { size: body, bold: false, italic: false, strike: false, code: false, hl: false, under: false, color: p.text, hide: false }; text.len()];
+    // A mark: hidden, or faint while the cursor is at it.
+    let mark = |st: &mut [S], r: Range<usize>, show: bool| st[r].iter_mut().for_each(|s| if show { s.color = p.faint } else { s.hide = true });
+    let mut ls = 0;
+    for line in text.split('\n') {
+        let le = ls + line.len();
+        let t = line.trim_start();
+        let mut at = le - t.len();
+        if let Some((level, rest)) = heading(t) {
+            let size = [26.0, 23.0, 20.0, 18.0, 16.0, 16.0][level - 1] * body / 16.0;
+            st[ls..le].iter_mut().for_each(|s| (s.size, s.bold) = (size, true));
+            let end = at + t.len() - rest.len();
+            mark(&mut st, at..end, near(&(ls..le)));
+            at = end;
+        } else if let Some(m) = ["- [ ] ", "- [x] ", "- [X] ", "- ", "* ", "+ ", "> "].into_iter().find(|m| t.starts_with(m)) {
+            mark(&mut st, at..at + m.len(), true);
+            at += m.len();
+        } else if let Some((num, _)) = numbered(t) {
+            mark(&mut st, at..at + num.len() + 2, true);
+            at += num.len() + 2;
+        }
+        if t.starts_with("```") || t.starts_with('|') {
+            ls = le + 1;
+            continue;
+        }
+        // Closing marks already paired with an opening one.
+        let mut taken = vec![false; le + 1];
+        let mut i = at;
+        while i < le {
+            let rest = &text[i..le];
+            if taken[i] {
+                i += 1;
+                continue;
+            }
+            if let Some(e) = rest.strip_prefix("[[").and_then(|r| r.find("]]")) {
+                let (inner, close) = (i + 2..i + 2 + e, i + 2 + e);
+                let show = near(&(i..close + 2));
+                let label = text[inner.clone()].find('|').map_or(inner.start, |k| inner.start + k + 1);
+                mark(&mut st, i..label, show);
+                mark(&mut st, close..close + 2, show);
+                st[label..close].iter_mut().for_each(|s| (s.color, s.under) = (accent(), true));
+                i = close + 2;
+                continue;
+            }
+            if let Some(m) = ["**", "~~", "==", "*", "`"].into_iter().find(|m| rest.starts_with(m)) {
+                if let Some(e) = rest[m.len()..].find(m).filter(|&e| e > 0) {
+                    let close = i + m.len() + e;
+                    let show = near(&(i..close + m.len()));
+                    mark(&mut st, i..i + m.len(), show);
+                    mark(&mut st, close..close + m.len(), show);
+                    taken[close..close + m.len()].iter_mut().for_each(|t| *t = true);
+                    for s in &mut st[i + m.len()..close] {
+                        match m {
+                            "**" => s.bold = true,
+                            "~~" => s.strike = true,
+                            "==" => s.hl = true,
+                            "*" => s.italic = true,
+                            _ => s.code = true,
+                        }
+                    }
+                    // Code holds no other marks.
+                    i = if m == "`" { close + 1 } else { i + m.len() };
+                    continue;
+                }
+            }
+            if rest.starts_with('#') && (i == at || text[..i].ends_with(' ')) {
+                let n = rest[1..].chars().take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '/')).map(char::len_utf8).sum::<usize>();
+                if n > 0 {
+                    st[i..i + 1 + n].iter_mut().for_each(|s| s.color = accent());
+                    i += 1 + n;
+                    continue;
+                }
+            }
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+        ls = le + 1;
+    }
+    // Bionic Reading, as in the formatted text: the start of each plain word is bold.
+    if let Some(share) = bionic {
+        let plain = |s: &S| !s.bold && !s.code && !s.hide && s.color == p.text;
+        let mut b = 0;
+        while let Some(c) = text[b..].chars().next() {
+            if c.is_whitespace() || !plain(&st[b]) {
+                b += c.len_utf8();
+                continue;
+            }
+            // A word ends at a space or where its style changes, like the formatted text's pieces.
+            let first = st[b];
+            let starts: Vec<usize> = text[b..].char_indices().map(|(k, _)| b + k).take_while(|&k| !text[k..].starts_with(char::is_whitespace) && st[k] == first).collect();
+            let end = starts.last().map_or(b, |&k| k + text[k..].chars().next().map_or(1, char::len_utf8));
+            if text[b..end].chars().any(char::is_alphabetic) {
+                // 1 letter of 1-3, 2 of 4, else its share rounded up.
+                let n = match starts.len() {
+                    0..=3 => 1,
+                    4 => 2,
+                    n => (n as f32 * share).ceil() as usize,
+                };
+                let cut = starts.get(n).copied().unwrap_or(end);
+                st[b..cut].iter_mut().for_each(|s| s.bold = true);
+            }
+            b = end;
+        }
+    }
+    let mut job = egui::text::LayoutJob::default();
+    if text.is_empty() {
+        // Still a line as tall as the text, to type in.
+        job.append("", 0.0, egui::TextFormat { font_id: egui::FontId::proportional(body), color: p.text, ..Default::default() });
+        return job;
+    }
+    let mut add = |run: &str, s: S| {
+        let mut f = egui::TextFormat { color: s.color, ..Default::default() };
+        f.font_id = if s.hide {
+            egui::FontId::proportional(1.0)
+        } else if s.code {
+            egui::FontId::monospace(s.size - 2.0)
+        } else {
+            egui::FontId::new(s.size, fam(s.bold, s.italic))
+        };
+        if s.hide {
+            f.color = Color32::TRANSPARENT;
+        }
+        if s.code {
+            f.background = p.panel;
+        }
+        if s.hl {
+            f.background = Color32::from_rgba_unmultiplied(255, 208, 0, 70);
+        }
+        if s.strike {
+            f.strikethrough = Stroke::new(1.0, s.color);
+        }
+        if s.under {
+            f.underline = Stroke::new(1.0, s.color);
+        }
+        job.append(run, 0.0, f);
+    };
+    let mut start = 0;
+    for (b, _) in text.char_indices().skip(1).chain([(text.len(), ' ')]) {
+        if b == text.len() || st[b] != st[start] {
+            add(&text[start..b], st[start]);
+            start = b;
+        }
+    }
+    job
+}
+
 /// A list line: its marker, then text that wraps beside the marker rather than under it.
 fn list_item(ui: &mut egui::Ui, indent: f32, marker: impl FnOnce(&mut egui::Ui), text: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal_top(|ui| {
@@ -541,6 +705,28 @@ mod tests {
         assert_eq!(get(true)[1], "one\ntwo");
         assert_eq!(blocks("```\nopen", false, false), vec![0..8]);
         assert!(blocks("", true, false).is_empty());
+    }
+
+    #[test]
+    fn live_preview_hides_marks_away_from_the_cursor() {
+        // The text of each section that is drawn (not hidden).
+        let shown = |t: &str, sel| {
+            let job = live_job(t, 16.0, sel, None);
+            job.sections.iter().filter(|s| s.format.color != Color32::TRANSPARENT).map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0]).collect::<String>()
+        };
+        let t = "# Title\nsome **bold** and [[Note|label]] `x`";
+        assert_eq!(shown(t, None), "Title\nsome bold and label x");
+        // Cursor on the heading line shows "# "; inside the bold word shows its marks only.
+        assert_eq!(shown(t, Some((2, 2))), "# Title\nsome bold and label x");
+        assert_eq!(shown(t, Some((15, 15))), "Title\nsome **bold** and label x");
+        let job = live_job(t, 16.0, None, None);
+        let bold = job.sections.iter().find(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0] == "bold").unwrap();
+        assert_eq!(bold.format.font_id.family, FontFamily::Name("bold".into()));
+        assert!(live_job("", 16.0, None, None).sections.len() == 1);
+        // Bionic Reading stays while typing: "reading" (7 letters, share 0.5) gets 4 bold, "go" 1; bold text is left alone.
+        let job = live_job("reading go **all**", 16.0, None, Some(0.5));
+        let bolded: Vec<&str> = job.sections.iter().filter(|s| s.format.font_id.family == FontFamily::Name("bold".into())).map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0]).collect();
+        assert_eq!(bolded, ["read", "g", "all"]);
     }
 
     #[test]

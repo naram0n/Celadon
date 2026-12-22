@@ -1,9 +1,11 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window behind the app
 //! Vault Notes: a local Markdown notes app laid out like the person's vault: a drill-down explorer with search,
 //! their ribbon, an editing toolbar, "/" commands, a command palette, graph code blocks and their plugins' features.
 
 mod blocks;
 mod chrome;
 mod editor;
+mod files;
 mod graphs;
 mod icons;
 mod markdown;
@@ -80,6 +82,7 @@ fn main() -> eframe::Result {
         }
     }
     options.viewport = if screenshot.is_some() { viewport } else { viewport.with_maximized(true) };
+    options.renderer = eframe::Renderer::Glow; // opens the window ~0.3 s sooner than wgpu
     eframe::run_native(
         "Vault Notes",
         options,
@@ -110,6 +113,8 @@ fn fonts(ctx: &egui::Context) {
             Err(_) => {}
         }
     }
+    defs.font_data.insert("lucide".into(), Arc::new(egui::FontData::from_static(include_bytes!("lucide/lucide.ttf"))));
+    defs.families.insert(FontFamily::Name("lucide".into()), vec!["lucide".into()]);
     ctx.set_fonts(defs);
 }
 
@@ -195,6 +200,9 @@ struct App {
     highlight: Option<(String, Instant)>,
     search: String,
     home_query: String,
+    logo: Option<egui::TextureHandle>,
+    /// The explorer's rows can be dragged into another order.
+    arranging: bool,
     rename: String,
     vault_input: String,
     status: String,
@@ -205,7 +213,15 @@ struct App {
     /// The command whose new hotkey the settings window is waiting for.
     capture: Option<&'static str>,
     hotkey_query: String,
-    confirm_delete: bool,
+    /// What the settings window's search box looks for.
+    settings_query: String,
+    /// How many settings it found.
+    settings_found: usize,
+    /// Read from the vault when the settings first list them.
+    installed: Option<Vec<plugins::Plugin>>,
+    /// The note the delete dialog is about.
+    confirm_delete: Option<String>,
+    ask: Option<files::Ask>,
     /// Reading view: the piece being typed in, and the note's earlier texts for Ctrl+Z.
     live: Option<note::Live>,
     serial: u64,
@@ -226,7 +242,7 @@ struct App {
     shot: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
     shot_requested: bool,
     styled: Option<(bool, [u8; 3])>,
-    /// From the open vault's own plugin settings.
+    /// Icons by path in the vault: from the vault's own plugin settings, then ours.
     icon_map: HashMap<String, (String, Option<Color32>)>,
     vault_widths: HashMap<String, f32>,
     /// Search results (note, matching line) and the (query, vault revision) they are for: big vaults are too slow to search every frame.
@@ -284,6 +300,8 @@ impl App {
             highlight: None,
             search: String::new(),
             home_query: String::new(),
+            logo: None,
+            arranging: false,
             rename: String::new(),
             vault_input: root.display().to_string(),
             status: String::new(),
@@ -293,7 +311,11 @@ impl App {
             settings: None,
             capture: None,
             hotkey_query: String::new(),
-            confirm_delete: false,
+            settings_query: String::new(),
+            settings_found: 0,
+            installed: None,
+            confirm_delete: None,
+            ask: None,
             live: None,
             serial: 0,
             undo: Vec::new(),
@@ -346,8 +368,14 @@ impl App {
                     let _ = v.create(showcase::SHOWCASE, showcase::SHOWCASE_TEXT);
                 }
                 self.icon_map = plugins::sidebar_icons(&root);
+                for (path, icon, color) in &self.set.icons {
+                    if let Ok(rel) = std::path::Path::new(path).strip_prefix(&root) {
+                        self.icon_map.insert(rel.to_string_lossy().replace('\\', "/"), (icon.clone(), graphs::color(color)));
+                    }
+                }
+                self.installed = None;
                 warframe::open_vault(&root);
-                pictures::open_vault(&root, v.files.iter().map(|f| f.0.clone()));
+                pictures::open_vault(&root, v.files.iter().cloned());
                 self.vault_widths = plugins::note_widths(&root);
                 self.hits_for = None;
                 self.vault = v;
@@ -543,79 +571,44 @@ impl App {
         }
     }
 
-    fn trash_current(&mut self) {
-        let Some(i) = self.current else { return };
+    fn trash_note(&mut self, name: &str) {
         self.flush();
-        let name = self.vault.notes[i].name.clone();
+        let Some(i) = self.vault.notes.iter().position(|n| n.name == name) else { return };
         let path = self.vault.notes[i].path.display().to_string();
         match self.vault.trash(i, self.set.delete_forever) {
             Ok(()) => {
                 self.set.bookmarks.retain(|b| *b != path);
+                self.set.icons.retain(|i| i.0 != path);
+                self.set.order.retain(|o| *o != path);
+                self.set.colors.retain(|c| c.0 != path);
+                self.icon_map.remove(&files::key(name, false));
                 self.save_settings();
-                self.tabs.retain(|t| *t != Tab::Note(name.clone()));
+                // The open tab and the place in the history stay where they are when another note goes.
+                let gone = Tab::Note(name.to_string());
+                self.active -= self.tabs.iter().take(self.active).filter(|t| **t == gone).count();
+                self.tabs.retain(|t| *t != gone);
                 if self.tabs.is_empty() {
                     self.tabs.push(Tab::Home);
                 }
-                self.history.retain(|h| *h != name);
-                self.hist_pos = self.history.len().saturating_sub(1);
+                self.hist_pos = self.history.iter().take(self.hist_pos + 1).filter(|h| *h != name).count().saturating_sub(1);
+                self.history.retain(|h| h != name);
                 self.status = if self.set.delete_forever { "Deleted" } else { "Moved to .trash" }.into();
-                let a = self.active;
+                let a = self.active.min(self.tabs.len() - 1);
                 self.activate(a);
             }
             Err(e) => self.status = format!("Couldn't delete: {e}"),
         }
     }
 
+    /// The title above the note was edited.
     fn rename_current(&mut self) {
         let Some(i) = self.current else { return };
         let note = &self.vault.notes[i];
-        let old = note.name.clone();
-        let folder = note.folder().to_string();
+        let (old, folder) = (note.name.clone(), note.folder());
         let new = if folder.is_empty() { self.rename.trim().to_string() } else { format!("{folder}/{}", self.rename.trim()) };
-        if self.rename.trim().is_empty() || new == old {
-            self.rename = note.title().to_string();
-            return;
+        if !self.rename.trim().is_empty() {
+            self.relocate(&old, &new, false);
         }
-        self.flush();
-        let path = self.vault.notes[i].path.display().to_string();
-        let edits = if self.set.is(F::Relink) {
-            (0..self.vault.notes.len()).for_each(|k| self.vault.refresh(k));
-            self.vault.link_edits(i, &new)
-        } else {
-            Vec::new()
-        };
-        match self.vault.rename(i, &new) {
-            Ok(j) => {
-                let new = self.vault.notes[j].name.clone();
-                let new_path = self.vault.notes[j].path.display().to_string();
-                self.set.bookmarks.iter_mut().filter(|b| **b == path).for_each(|b| *b = new_path.clone());
-                self.set.widths.iter_mut().filter(|w| w.0 == old).for_each(|w| w.0 = new.clone());
-                self.save_settings();
-                for t in self.tabs.iter_mut() {
-                    if *t == Tab::Note(old.clone()) {
-                        *t = Tab::Note(new.clone());
-                    }
-                }
-                for h in self.history.iter_mut() {
-                    if *h == old {
-                        *h = new.clone();
-                    }
-                }
-                self.live = None;
-                self.status = if edits.is_empty() { "Renamed".into() } else { format!("Renamed; updated links in {}", plural(edits.len(), "note")) };
-                for (name, text) in edits {
-                    let name = if name == old { &new } else { &name };
-                    let Some(k) = self.vault.notes.iter().position(|n| n.name == *name) else { continue };
-                    self.vault.notes[k].text = text;
-                    if let Err(e) = self.vault.save(k) {
-                        self.status = format!("Renamed, but couldn't update the links in {name}: {e}");
-                        self.touch(k);
-                    }
-                }
-            }
-            Err(e) => self.status = format!("Couldn't rename: {e}"),
-        }
-        self.sync_current();
         self.rename = self.current.map(|i| self.vault.notes[i].title().to_string()).unwrap_or_default();
     }
 
@@ -711,8 +704,13 @@ impl App {
             "app:sidebar" => self.left_open = !self.left_open,
             "app:home" => self.new_tab(),
             "app:settings" => self.settings = Some(Page::General),
-            "app:delete" if self.set.is(F::Confirm) => self.confirm_delete = self.current.is_some(),
-            "app:delete" => self.trash_current(),
+            "app:delete" if self.set.is(F::Confirm) => self.confirm_delete = self.current.map(|i| self.vault.notes[i].name.clone()),
+            "app:delete" => {
+                if let Some(i) = self.current {
+                    let name = self.vault.notes[i].name.clone();
+                    self.trash_note(&name);
+                }
+            }
             "app:close" => {
                 let a = self.active;
                 self.close_tab(a);
@@ -756,8 +754,12 @@ impl App {
         let mut run = None;
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.18).max(20.0));
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(96.0), egui::Sense::hover());
-            icons::paint(ui.painter(), r, "martini", accent());
+            let logo = self.logo.get_or_insert_with(|| {
+                let img = image::load_from_memory(include_bytes!("obsidian.png")).expect("the logo is a PNG").to_rgba8();
+                let img = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img);
+                ui.ctx().load_texture("logo", img, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)))
+            });
+            ui.add(egui::Image::new((logo.id(), Vec2::splat(0.96 * self.set.logo_size))));
             ui.add_space(18.0);
             let w = 520.0_f32.min(ui.available_width() - 40.0);
             egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
@@ -770,25 +772,30 @@ impl App {
             });
             let q = self.home_query.trim().to_lowercase();
             if !q.is_empty() {
-                let hits: Vec<usize> = (0..self.vault.notes.len()).filter(|&i| self.vault.notes[i].name.to_lowercase().contains(&q)).take(self.set.home_results).collect();
+                let hits: Vec<usize> = (0..self.vault.notes.len()).filter(|&i| self.vault.notes[i].name.to_lowercase().contains(&q)).collect();
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    open = hits.first().copied();
+                }
                 ui.add_space(4.0);
                 egui::Frame::new().fill(p.panel).corner_radius(8.0).inner_margin(6.0).show(ui, |ui| {
-                    ui.set_width(w);
-                    for &i in &hits {
-                        let n = &self.vault.notes[i];
-                        if ui.add(egui::Button::new(RichText::new(n.title()).color(p.text)).frame(false)).clicked() {
-                            open = Some(i);
-                        }
-                        if self.set.is(F::HomePath) && !n.folder().is_empty() {
-                            ui.label(RichText::new(n.folder()).size(11.0).color(p.faint));
-                        }
-                    }
+                    ui.set_width(w + 8.0); // as wide as the search box
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     if hits.is_empty() {
                         ui.label(RichText::new("No notes found").color(p.faint));
                     }
-                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        open = open.or(hits.first().copied());
-                    }
+                    let path = self.set.is(F::HomePath);
+                    let row = if path { 40.0 } else { 32.0 };
+                    // Room for the buttons below; a longer list scrolls.
+                    let height = (ui.available_height() - 80.0).max(row * 3.0);
+                    egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).auto_shrink([false, true]).show_rows(ui, row, hits.len(), |ui, rows| {
+                        for &i in &hits[rows] {
+                            let n = &self.vault.notes[i];
+                            let folder = path.then(|| if n.folder().is_empty() { self.vault_name() } else { n.folder().to_string() });
+                            if chrome::item(ui, self.own_icon(&n.name, false), n.title(), self.text_color(&n.path.display().to_string(), false), folder.as_deref(), None, false, &p).clicked() {
+                                open = Some(i);
+                            }
+                        }
+                    });
                 });
             }
             let marks = if q.is_empty() && self.set.is(F::Bookmarks) && self.set.is(F::HomeBookmarks) { self.bookmarks() } else { Vec::new() };
@@ -877,12 +884,9 @@ impl App {
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
-        let Some(i) = self.current.filter(|_| self.confirm_delete) else {
-            self.confirm_delete = false;
-            return;
-        };
+        let Some(name) = self.confirm_delete.clone() else { return };
         let p = pal();
-        let title = self.vault.notes[i].title().to_string();
+        let title = chrome::file_name(&name);
         let mut done = false;
         let modal = egui::Modal::new(egui::Id::unique("confirm-delete")).show(ctx, |ui| {
             ui.set_width(380.0);
@@ -894,13 +898,13 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 done = ui.add(egui::Button::new("Cancel").fill(p.hover)).clicked();
                 if ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(Color32::from_rgb(200, 50, 60))).clicked() {
-                    self.trash_current();
+                    self.trash_note(&name);
                     done = true;
                 }
             });
         });
         if done || modal.should_close() {
-            self.confirm_delete = false;
+            self.confirm_delete = None;
         }
     }
 
@@ -994,7 +998,7 @@ impl eframe::App for App {
         self.draw(ui);
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // A lock usually lasts moments; after two seconds the text goes to a file of its own.
         for _ in 0..10 {
             self.flush();
@@ -1080,6 +1084,7 @@ impl App {
         }
         self.command_palette(&ctx);
         self.confirm_dialog(&ctx);
+        self.ask_dialog(&ctx);
         self.settings_window(&ctx);
         self.take_screenshot(&ctx);
     }
@@ -1125,25 +1130,6 @@ fn char_byte(s: &str, ch: usize) -> usize {
 
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { s.chars().take(max).collect::<String>() + "…" }
-}
-
-fn local(t: SystemTime) -> chrono::DateTime<chrono::Local> {
-    chrono::DateTime::<chrono::Local>::from(t)
-}
-
-/// Mobile Explorer's date: time today, "Yesterday", weekday this week, else "Dec 3" (with the year if older).
-fn short_date(t: SystemTime) -> String {
-    let d = local(t);
-    let now = chrono::Local::now();
-    let days = (now.date_naive() - d.date_naive()).num_days();
-    let same_year = d.format("%Y").to_string() == now.format("%Y").to_string();
-    match days {
-        i64::MIN..=0 => d.format("%-I:%M %p").to_string(),
-        1 => "Yesterday".into(),
-        2..=6 => d.format("%A").to_string(),
-        _ if same_year => d.format("%b %-d").to_string(),
-        _ => d.format("%b %-d, %Y").to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -1253,6 +1239,20 @@ mod tests {
         }
         type_in(&mut app, "X");
         assert_eq!(app.vault.notes[i].text, "# One\n\nXtwo\n- three\n");
+        // Dragging from formatted text down over the next line selects across both, like the original.
+        app.live = None;
+        frame(&mut app, vec![]);
+        let from = Pos2::new(x, y);
+        frame(&mut app, vec![egui::Event::PointerMoved(from)]);
+        frame(&mut app, vec![click(from, left, true)]);
+        for k in 1..=12 {
+            frame(&mut app, vec![egui::Event::PointerMoved(from + Vec2::new(40.0, 8.0 * k as f32))]);
+        }
+        let (a, b) = note::selection(&ctx, app.editor_id(i)).unwrap();
+        assert!(app.piece().starts_with("Xtwo\n- three"), "{:?}", app.piece());
+        assert!(a == 0 && b > "Xtwo\n".len(), "selected {a}..{b}");
+        frame(&mut app, vec![click(from + Vec2::new(40.0, 96.0), left, false)]);
+        assert_eq!(app.vault.notes[i].text, "# One\n\nXtwo\n- three\n");
         // The empty line above it can be clicked too.
         app.live = None;
         frame(&mut app, vec![]);
@@ -1321,9 +1321,9 @@ mod tests {
         assert_eq!(app.vault.notes[app.vault.find("Linker").unwrap()].text, "[[Longer]]");
         app.run(&ctx, "app:delete");
         frame(&mut app, vec![]);
-        assert!(app.confirm_delete && app.vault.find("Longer").is_some());
-        app.confirm_delete = false;
-        app.trash_current();
+        assert!(app.confirm_delete.is_some() && app.vault.find("Longer").is_some());
+        app.confirm_delete = None;
+        app.trash_note("Longer");
         assert!(app.bookmarks().is_empty() && app.vault.find("Longer").is_none());
 
         // Search finds text inside notes; every dialog, view and settings page draws.
@@ -1335,7 +1335,7 @@ mod tests {
             app.loc = loc;
             frame(&mut app, vec![]);
         }
-        for page in [Page::General, Page::Editor, Page::Files, Page::Appearance, Page::Hotkeys, Page::Core, Page::Community, Page::Plugin("custom-note-width"), Page::Plugin("editing-toolbar"), Page::Plugin("home-tab"), Page::Plugin("improved-random-note")] {
+        for page in [Page::General, Page::Editor, Page::Files, Page::Appearance, Page::Home, Page::Random, Page::Hotkeys, Page::Core, Page::Community, Page::Plugin("custom-note-width"), Page::Plugin("editing-toolbar")] {
             app.settings = Some(page);
             frame(&mut app, vec![]);
         }
@@ -1344,6 +1344,25 @@ mod tests {
         app.capture = Some("app:random");
         frame(&mut app, vec![egui::Event::Key { key: egui::Key::N, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }]);
         assert!(app.capture.is_none() && app.set.hotkeys.iter().filter(|h| h.1.logical_key == egui::Key::N).all(|h| h.0 == "app:random"));
+        // Searching the settings shows matching rows of every page; picking a page ends it.
+        let shown = |app: &mut App, q: &str| {
+            app.settings_query = q.into();
+            frame(app, vec![]);
+            app.settings_found
+        };
+        assert_eq!((shown(&mut app, "LOGO"), shown(&mut app, "home bookmarked"), shown(&mut app, "no such thing")), (1, 1, 0));
+        assert!(shown(&mut app, "dark") > 0 && shown(&mut app, "bold") > 0);
+        // A hotkey can be set from the results.
+        app.capture = Some("app:random");
+        frame(&mut app, vec![]);
+        assert!(app.capture.is_some());
+        let nav = ctx.memory(|m| m.area_rect(egui::Id::unique("settings"))).unwrap().left_top();
+        for y in (90..200).step_by(10) {
+            press(&mut app, nav + Vec2::new(60.0, y as f32));
+        }
+        assert!(app.settings_query.is_empty() && app.capture.is_none());
+        app.settings = Some(Page::General);
+        frame(&mut app, vec![]);
         // The settings window can be dragged by its title.
         let place = |ctx: &egui::Context| ctx.memory(|m| m.area_rect(egui::Id::unique("settings"))).unwrap();
         let was = place(&ctx);
@@ -1367,6 +1386,42 @@ mod tests {
         for editing in [false, true] {
             app.editing = editing;
             frame(&mut app, vec![]);
+        }
+    }
+
+    /// Dragging a window off the place where it was grabbed selects nothing in the note behind it.
+    #[test]
+    fn dragging_a_window_leaves_the_note_alone() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        let mut app = App::new(Some(PathBuf::from("unused.png")));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            // Tall, so the settings window has room to move down.
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 1600.0)));
+            ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| app.draw(ui)).textures_delta.clear();
+        };
+        let i = app.vault.create("Lines", &"some words in a line\n".repeat(60)).unwrap();
+        app.select(Some(i), false);
+        app.settings = Some(Page::General);
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        let place = || ctx.memory(|m| m.area_rect(egui::Id::unique("settings"))).unwrap();
+        // By its title: down until text is behind the title, then off that text. Then by the corner that resizes it.
+        for (title, step) in [(true, Vec2::new(-10.0, 5.0)), (true, Vec2::new(0.0, 15.0)), (false, Vec2::new(-15.0, -20.0))] {
+            let was = place();
+            let grab = if title { was.center_top() + Vec2::new(0.0, 14.0) } else { was.right_bottom() - Vec2::splat(2.0) };
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, vec![egui::Event::PointerMoved(grab)]);
+            frame(&mut app, vec![button(grab, true)]);
+            for k in 1..=10 {
+                frame(&mut app, vec![egui::Event::PointerMoved(grab + step * k as f32)]);
+                assert!(app.live.is_none(), "the note took the drag (title: {title})");
+            }
+            frame(&mut app, vec![button(grab + step * 10.0, false)]);
+            frame(&mut app, vec![]);
+            assert!(app.live.is_none());
+            assert_ne!(place(), was, "the window didn't follow (title: {title})");
         }
     }
 

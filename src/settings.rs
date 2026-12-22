@@ -71,10 +71,13 @@ pub const FLAGS: [(F, &str, &str, &str, bool); 28] = [
 const HOTKEYS: [(&str, &str); 8] = [("app:new-note", "Ctrl+N"), ("app:palette", "Ctrl+P"), ("app:toggle-mode", "Ctrl+E"), ("app:close", "Ctrl+W"), ("app:home", "Ctrl+T"), ("bold", "Ctrl+B"), ("italic", "Ctrl+I"), ("app:settings", "Ctrl+Comma")];
 
 /// Community plugins with a settings page of their own.
-const PAGES: [(&str, &str); 4] = [("custom-note-width", "Custom Note Width"), ("editing-toolbar", "Editing Toolbar"), ("home-tab", "Home tab"), ("improved-random-note", "Improved Random Note")];
+const PAGES: [(&str, &str); 2] = [("custom-note-width", "Custom Note Width"), ("editing-toolbar", "Editing Toolbar")];
 
-/// Ribbon buttons, top to bottom: (command, plugin it belongs to, if any).
-pub const RIBBON: [(&str, &str); 4] = [("app:theme", ""), ("app:palette", ""), ("app:random", "improved-random-note"), ("app:readable", "")];
+/// Ribbon buttons, top to bottom.
+pub const RIBBON: [&str; 4] = ["app:theme", "app:palette", "app:random", "app:readable"];
+
+/// The pages under "Options".
+const OPTIONS: [(Page, &str); 9] = [(Page::General, "General"), (Page::Editor, "Editor"), (Page::Files, "Files and links"), (Page::Appearance, "Appearance"), (Page::Home, "Home tab"), (Page::Random, "Random note"), (Page::Hotkeys, "Hotkeys"), (Page::Core, "Core plugins"), (Page::Community, "Community plugins")];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
@@ -82,6 +85,8 @@ pub enum Page {
     Editor,
     Files,
     Appearance,
+    Home,
+    Random,
     Hotkeys,
     Core,
     Community,
@@ -106,6 +111,8 @@ pub struct Settings {
     pub toolbar_hidden: Vec<String>,
     /// Full paths of bookmarked notes, so every vault has its own.
     pub bookmarks: Vec<String>,
+    /// Icons given to notes and folders: (full path, icon, color as #rrggbb or empty).
+    pub icons: Vec<(String, String, String)>,
     pub hotkeys: Vec<(String, KeyboardShortcut)>,
     /// "explorer", "vault", "current" or "folder" (then `new_folder`).
     pub new_in: String,
@@ -116,7 +123,15 @@ pub struct Settings {
     /// "visible", "hidden" or "source".
     pub properties: String,
     pub open_editing: bool,
-    pub home_results: usize,
+    /// Size of the logo on the Home tab, in %.
+    pub logo_size: f32,
+    /// Notes, files and folders arranged by hand in the explorer, by full path. Those not in here come after, by name.
+    pub order: Vec<String>,
+    /// Text colors given to notes and folders in the explorer: (full path, #rrggbb).
+    pub colors: Vec<(String, String)>,
+    /// Text colors of all other folders and notes; empty for the theme's.
+    pub folder_color: String,
+    pub note_color: String,
     /// Folders the random note never comes from, separated by commas.
     pub random_skip: String,
 }
@@ -137,6 +152,7 @@ impl Default for Settings {
             ribbon_hidden: Vec::new(),
             toolbar_hidden: Vec::new(),
             bookmarks: Vec::new(),
+            icons: Vec::new(),
             hotkeys: HOTKEYS.iter().map(|(c, k)| (c.to_string(), parse_keys(k).unwrap())).collect(),
             new_in: "explorer".into(),
             new_folder: String::new(),
@@ -144,7 +160,11 @@ impl Default for Settings {
             excluded: String::new(),
             properties: "visible".into(),
             open_editing: false,
-            home_results: 20,
+            logo_size: 100.0,
+            order: Vec::new(),
+            colors: Vec::new(),
+            folder_color: String::new(),
+            note_color: String::new(),
             random_skip: String::new(),
         }
     }
@@ -214,6 +234,7 @@ impl Settings {
                 "ribbon_hidden" => s.ribbon_hidden = list(v),
                 "toolbar_hidden" => s.toolbar_hidden = list(v),
                 "bookmarks" => s.bookmarks = list(v),
+                "icons" => s.icons = list(v).iter().filter_map(|e| e.rsplit_once('~').and_then(|(e, c)| e.rsplit_once('~').map(|(p, i)| (p.into(), i.into(), c.into())))).collect(),
                 "hotkeys" => s.hotkeys = list(v).iter().filter_map(|e| e.split_once('~').and_then(|(c, k)| Some((c.to_string(), parse_keys(k)?)))).collect(),
                 "new_in" => s.new_in = v.into(),
                 "new_folder" => s.new_folder = v.into(),
@@ -221,7 +242,11 @@ impl Settings {
                 "excluded" => s.excluded = v.into(),
                 "properties" => s.properties = v.into(),
                 "open_editing" => s.open_editing = v == "1",
-                "home_results" => s.home_results = num(v, 1.0, 50.0, 20.0) as usize,
+                "logo_size" => s.logo_size = num(v, 25.0, 400.0, 100.0),
+                "order" => s.order = list(v),
+                "colors" => s.colors = list(v).iter().filter_map(|e| e.rsplit_once('~').map(|(p, c)| (p.into(), c.into()))).collect(),
+                "folder_color" => s.folder_color = v.into(),
+                "note_color" => s.note_color = v.into(),
                 "random_skip" => s.random_skip = v.into(),
                 "widths" => s.widths = list(v).iter().filter_map(|e| e.rsplit_once('~').and_then(|(n, w)| Some((n.to_string(), w.parse().ok()?)))).collect(),
                 _ => {
@@ -250,6 +275,7 @@ impl Settings {
             ("ribbon_hidden", self.ribbon_hidden.join("|")),
             ("toolbar_hidden", self.toolbar_hidden.join("|")),
             ("bookmarks", self.bookmarks.join("|")),
+            ("icons", self.icons.iter().map(|(p, i, c)| format!("{p}~{i}~{c}")).collect::<Vec<_>>().join("|")),
             ("hotkeys", self.hotkeys.iter().map(|(c, k)| format!("{c}~{}", show_keys(k))).collect::<Vec<_>>().join("|")),
             ("new_in", self.new_in.clone()),
             ("new_folder", self.new_folder.clone()),
@@ -257,7 +283,11 @@ impl Settings {
             ("excluded", self.excluded.clone()),
             ("properties", self.properties.clone()),
             ("open_editing", b(self.open_editing)),
-            ("home_results", self.home_results.to_string()),
+            ("logo_size", self.logo_size.to_string()),
+            ("order", self.order.join("|")),
+            ("colors", self.colors.iter().map(|(p, c)| format!("{p}~{c}")).collect::<Vec<_>>().join("|")),
+            ("folder_color", self.folder_color.clone()),
+            ("note_color", self.note_color.clone()),
             ("random_skip", self.random_skip.clone()),
         ];
         pairs.into_iter().chain(FLAGS.iter().zip(self.flags).map(|(f, on)| (f.1, b(on)))).map(|(k, v)| format!("{k}={v}\n")).collect()
@@ -284,6 +314,17 @@ impl Settings {
 
 /// One setting: name and description on the left, its control on the right, a line below.
 fn row(ui: &mut egui::Ui, name: &str, desc: &str, control: impl FnOnce(&mut egui::Ui)) {
+    if let Some(mut f) = Filter::get(ui) {
+        let text = format!("{} {name} {desc}", f.page).to_lowercase();
+        if !f.words.iter().all(|w| text.contains(w)) {
+            return;
+        }
+        if f.found == 0 {
+            title(ui, f.page);
+        }
+        f.found += 1;
+        ui.data_mut(|d| d.insert_temp(Filter::id(), f));
+    }
     let p = pal();
     let w = ui.available_width();
     ui.horizontal(|ui| {
@@ -302,7 +343,32 @@ fn row(ui: &mut egui::Ui, name: &str, desc: &str, control: impl FnOnce(&mut egui
     ui.add_space(8.0);
 }
 
+/// A heading inside a page. Search results only name the page.
 fn heading(ui: &mut egui::Ui, t: &str) {
+    if Filter::get(ui).is_none() {
+        title(ui, t);
+    }
+}
+
+/// While the settings are searched: `row` leaves out what doesn't match. Kept in egui's memory for the page being drawn.
+#[derive(Clone)]
+struct Filter {
+    words: Vec<String>,
+    page: &'static str,
+    found: usize,
+}
+
+impl Filter {
+    fn id() -> egui::Id {
+        egui::Id::unique("settings-filter")
+    }
+
+    fn get(ui: &egui::Ui) -> Option<Self> {
+        ui.data(|d| d.get_temp(Self::id()))
+    }
+}
+
+fn title(ui: &mut egui::Ui, t: &str) {
     ui.add_space(12.0);
     ui.label(RichText::new(t).font(bold(16.0)).color(pal().text));
     ui.add_space(8.0);
@@ -370,18 +436,24 @@ impl App {
         let window = egui::Window::new("Settings").id(egui::Id::unique("settings")).open(&mut open).frame(frame).title_frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8))).collapsible(false);
         window.default_size(size).min_size([560.0, 320.0]).default_pos(screen.center() - size / 2.0 - Vec2::new(0.0, 20.0)).show(ctx, |ui| {
             let side = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 4));
+            let mut picked = false;
             egui::Panel::left("settings-nav").exact_size(210.0).resizable(false).frame(side).show(ui, |ui| {
+                ui.add_space(6.0);
+                chrome::search_box(ui, &mut self.settings_query, "Search settings...", p.bg);
+                let searching = !self.settings_query.trim().is_empty();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let mut nav = |ui: &mut egui::Ui, to: Page, label: &str| {
                         let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), egui::Sense::click());
-                        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, page == to, label));
-                        if page == to || r.hovered() || r.has_focus() {
+                        let on = page == to && !searching;
+                        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, label));
+                        if on || r.hovered() || r.has_focus() {
                             ui.painter().rect_filled(rect, 4.0, p.hover);
                         }
-                        ui.painter().text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.5), if page == to { p.text } else { p.muted });
+                        ui.painter().text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.5), if on { p.text } else { p.muted });
                         if r.clicked() {
                             page = to;
+                            picked = true;
                         }
                     };
                     let group = |ui: &mut egui::Ui, t: &str| {
@@ -390,7 +462,7 @@ impl App {
                         ui.add_space(3.0);
                     };
                     group(ui, "Options");
-                    for (to, label) in [(Page::General, "General"), (Page::Editor, "Editor"), (Page::Files, "Files and links"), (Page::Appearance, "Appearance"), (Page::Hotkeys, "Hotkeys"), (Page::Core, "Core plugins"), (Page::Community, "Community plugins")] {
+                    for (to, label) in OPTIONS {
                         nav(ui, to, label);
                     }
                     group(ui, "Community plugins");
@@ -399,10 +471,20 @@ impl App {
                     }
                 });
             });
+            if picked {
+                self.settings_query.clear();
+            }
             let main = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 4, top: 4, bottom: 8 });
             egui::CentralPanel::default().frame(main).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt(("settings", format!("{page:?}"))).auto_shrink([false, false]).show(ui, |ui| {
-                    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 16, top: 8, bottom: 20 }).show(ui, |ui| self.settings_page(ui, &mut page, &mut vault));
+                let q = self.settings_query.trim().to_lowercase();
+                egui::ScrollArea::vertical().id_salt(("settings", if q.is_empty() { format!("{page:?}") } else { "search".into() })).auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 16, top: 8, bottom: 20 }).show(ui, |ui| {
+                        if q.is_empty() {
+                            self.settings_page(ui, &mut page, &mut vault);
+                        } else {
+                            self.settings_results(ui, &q, &mut page, &mut vault);
+                        }
+                    });
                 });
             });
         });
@@ -413,10 +495,36 @@ impl App {
         if let Some(v) = vault {
             self.open_vault(v);
         }
-        if !open || page != Page::Hotkeys {
+        if !open {
+            self.settings_query.clear();
+            self.installed = None;
+        }
+        if !open || (page != Page::Hotkeys && self.settings_query.trim().is_empty()) {
             self.capture = None;
         }
         self.settings = open.then_some(page);
+    }
+
+    /// The rows of every page that have all words of `q` in their name, description or page name.
+    fn settings_results(&mut self, ui: &mut egui::Ui, q: &str, page: &mut Page, vault: &mut Option<PathBuf>) {
+        let words: Vec<String> = q.split_whitespace().map(String::from).collect();
+        let pages: Vec<(Page, &'static str)> = OPTIONS.into_iter().chain(PAGES.iter().filter(|x| self.on(x.0)).map(|x| (Page::Plugin(x.0), x.1))).collect();
+        self.settings_found = 0;
+        for (from, label) in pages {
+            ui.data_mut(|d| d.insert_temp(Filter::id(), Filter { words: words.clone(), page: label, found: 0 }));
+            let mut to = from;
+            ui.push_id(label, |ui| self.settings_page(ui, &mut to, vault));
+            self.settings_found += Filter::get(ui).map_or(0, |f| f.found);
+            if to != from {
+                // A button in the results leads to a page.
+                *page = to;
+                self.settings_query.clear();
+            }
+        }
+        ui.data_mut(|d| d.remove::<Filter>(Filter::id()));
+        if self.settings_found == 0 {
+            ui.label(RichText::new("No settings match.").color(pal().faint));
+        }
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui, page: &mut Page, vault: &mut Option<PathBuf>) {
@@ -470,7 +578,7 @@ impl App {
                 row(ui, "Excluded files", "Folders to leave out of search, separated by commas.", |ui| text(ui, &mut s.excluded, "Archive, Old/Drafts"));
             }
             Page::Appearance => {
-                row(ui, "Base color scheme", "Choose the default color scheme.", |ui| pick(ui, "scheme", &mut s.scheme, &[("system", "Adapt to system"), ("light", "Light"), ("dark", "Dark")]));
+                row(ui, "Base color scheme", "The app's theme: light, dark or the same as the system.", |ui| pick(ui, "scheme", &mut s.scheme, &[("system", "Adapt to system"), ("light", "Light"), ("dark", "Dark")]));
                 row(ui, "Accent color", "Choose the accent color used throughout the app.", |ui| {
                     ui.color_edit_button_srgb(&mut s.accent);
                     if s.accent != DEFAULT_ACCENT && button(ui, "Reset") {
@@ -482,11 +590,18 @@ impl App {
                     ui.add(egui::Slider::new(&mut s.font_size, 10.0..=30.0).step_by(1.0));
                 });
                 s.flags(ui, &[F::QuickFont]);
+                heading(ui, "File explorer");
+                row(ui, "Folder text color", "For folders without a color of their own (right-click one to give it that).", |ui| {
+                    blocks::color_field(ui, &mut s.folder_color, p.text);
+                });
+                row(ui, "Note text color", "For notes and other files without a color of their own.", |ui| {
+                    blocks::color_field(ui, &mut s.note_color, p.text);
+                });
                 heading(ui, "Interface");
                 s.flags(ui, &[F::TabTitle, F::Ribbon]);
                 if s.is(F::Ribbon) {
                     heading(ui, "Ribbon menu configuration");
-                    show_list(ui, &mut s.ribbon_hidden, &RIBBON.map(|r| (r.0, editor::find(r.0).unwrap().name)));
+                    show_list(ui, &mut s.ribbon_hidden, &RIBBON.map(|r| (r, editor::find(r).unwrap().name)));
                 }
                 heading(ui, "Advanced");
                 // Ctrl+plus and Ctrl+minus change the zoom too, so `draw` is what saves it.
@@ -500,13 +615,20 @@ impl App {
                     ui.label(format!("{:.0}%", z * 100.0));
                 });
             }
+            Page::Home => {
+                row(ui, "Logo size", "How large the logo above the search box is.", |ui| {
+                    ui.add(egui::Slider::new(&mut s.logo_size, 25.0..=400.0).suffix("%").step_by(5.0));
+                });
+                s.flags(ui, &[F::HomePath, F::HomeBookmarks]);
+            }
             Page::Hotkeys => self.hotkeys_page(ui),
             Page::Core => s.flags(ui, &[F::Bookmarks, F::Palette, F::Slash, F::Words]),
             Page::Community => {
                 row(ui, "Installed plugins", "These run natively in this app; it does not run the plugins' JavaScript.", |_| {});
-                for pl in &plugins::installed(&self.vault.root) {
+                for pl in self.installed.get_or_insert_with(|| plugins::installed(&self.vault.root)).iter() {
                     let native = plugins::native(&pl.id);
-                    let about = format!("Version {} by {}\n{}", pl.version, pl.author, native.unwrap_or(&pl.description));
+                    let by = if pl.author.is_empty() { String::new() } else { format!(" by {}", pl.author) };
+                    let about = format!("Version {}{by}\n{}", pl.version, native.unwrap_or(&pl.description));
                     row(ui, &pl.name, &about, |ui| {
                         if native.is_none() {
                             ui.label(RichText::new("No version for this app yet").size(12.0).color(p.faint));
@@ -538,22 +660,13 @@ impl App {
                     }
                 });
             }
-            Page::Plugin("editing-toolbar") => {
+            Page::Plugin(_) => {
                 s.flags(ui, &[F::Toolbar]);
                 heading(ui, "Toolbar commands");
                 let items: Vec<(&str, &str)> = editor::TOOLBAR.iter().map(|t| (t.id(), t.label())).collect();
                 show_list(ui, &mut s.toolbar_hidden, &items);
             }
-            Page::Plugin("home-tab") => {
-                heading(ui, "Search settings");
-                row(ui, "Search results", "Set how many results display.", |ui| {
-                    ui.add(egui::Slider::new(&mut s.home_results, 1..=50));
-                });
-                s.flags(ui, &[F::HomePath]);
-                heading(ui, "Files display");
-                s.flags(ui, &[F::HomeBookmarks]);
-            }
-            Page::Plugin(_) => {
+            Page::Random => {
                 s.flags(ui, &[F::RandomNewTab]);
                 row(ui, "Select folders to exclude", "Folders the random note never comes from, separated by commas.", |ui| text(ui, &mut s.random_skip, "Archive, Daily"));
             }
@@ -583,8 +696,11 @@ impl App {
                 _ => {}
             }
         }
-        row(ui, "Search hotkeys", "A hotkey belongs to one command: giving it to another moves it.", |ui| text(ui, &mut self.hotkey_query, "Filter..."));
-        for c in find_commands(&self.hotkey_query) {
+        let searching = Filter::get(ui).is_some();
+        if !searching {
+            row(ui, "Search hotkeys", "A hotkey belongs to one command: giving it to another moves it.", |ui| text(ui, &mut self.hotkey_query, "Filter..."));
+        }
+        for c in find_commands(if searching { "" } else { &self.hotkey_query }) {
             row(ui, c.name, "", |ui| {
                 let waiting = self.capture == Some(c.id);
                 if icons::button(ui, "plus", &format!("Add a hotkey for {}", c.name), 24.0, p.muted, p.hover, waiting).clicked() {
@@ -614,7 +730,7 @@ mod tests {
     #[test]
     fn settings_survive_saving() {
         assert!(FLAGS.iter().enumerate().all(|(i, f)| f.0 as usize == i), "FLAGS is out of order");
-        let mut s = Settings { accent: [1, 2, 3], scheme: "system".into(), excluded: "A, B/C".into(), widths: vec![("N".into(), 67.0)], bookmarks: vec!["C:\\v\\a=b.md".into()], ..Default::default() };
+        let mut s = Settings { accent: [1, 2, 3], scheme: "system".into(), logo_size: 150.0, colors: vec![("C:\\v\\a~b".into(), "#00ff00".into())], note_color: "#0000ff".into(), order: vec!["C:\\v\\b".into(), "C:\\v\\a.md".into()], excluded: "A, B/C".into(), widths: vec![("N".into(), 67.0)], bookmarks: vec!["C:\\v\\a=b.md".into()], icons: vec![("C:\\v\\a~b.md".into(), "star".into(), "#ff0000".into()), ("C:\\v\\c".into(), "".into(), "".into())], ..Default::default() };
         s.flags = s.flags.map(|x| !x);
         s.hotkeys.push(("h1".into(), parse_keys("Ctrl+Alt+Shift+F5").unwrap()));
         assert_eq!(Settings::parse(&s.to_text()), s);

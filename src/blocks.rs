@@ -282,7 +282,7 @@ pub fn text_field(ui: &mut egui::Ui, s: &mut String, hint: &str, w: f32) -> bool
     ui.add(egui::TextEdit::singleline(s).hint_text(hint).background_color(pal().panel).desired_width(w - 8.0)).changed()
 }
 
-fn hex(c: Color32) -> String {
+pub fn hex(c: Color32) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
 }
 

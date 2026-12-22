@@ -27,7 +27,7 @@ picture; templates and workspaces were removed at the owner's request).
 - Folders first, then by name (`getSortedChildren`).
 - Count on a folder: its direct children, every file type (`renderFolderItem`).
 - Subtitle "15 folders, 10 notes" (`renderHeader`). The owner asked for bookmarks in place of Recents.
-- Dates: time today, "Yesterday", weekday under 7 days, else "Dec 3" (`formatDate`).
+- Rows show no dates, and can be arranged by hand, at the owner's request.
 - Revealed row stays lit 1000 ms (`renderFolderInto`).
 - The search box is an addition the owner asked for.
 

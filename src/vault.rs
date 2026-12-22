@@ -29,8 +29,8 @@ impl Note {
 pub struct Vault {
     pub root: PathBuf,
     pub notes: Vec<Note>,
-    /// Everything that is not a note (pictures, PDFs...): relative path and date.
-    pub files: Vec<(String, SystemTime)>,
+    /// Everything that is not a note (pictures, PDFs...), by relative path.
+    pub files: Vec<String>,
     /// Every folder (relative, "/"-separated), including empty ones.
     pub folders: Vec<String>,
     /// Goes up on every change, so search results know when they are stale.
@@ -63,7 +63,7 @@ impl Vault {
         if let Some(i) = self.position(&name) {
             return Ok(i);
         }
-        let path = self.root.join(format!("{name}.md"));
+        let path = self.file(&format!("{name}.md"));
         if path.exists() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a file with that name exists but isn't readable text"));
         }
@@ -75,6 +75,11 @@ impl Vault {
         let modified = disk_time(&path);
         self.notes.push(Note { name: name.clone(), path, text: text.to_string(), modified, unsaved: false });
         Ok(self.resorted(&name))
+    }
+
+    /// Where a path in the vault is on disk, with the system's own separators, like the paths read from there.
+    pub fn file(&self, rel: &str) -> PathBuf {
+        self.root.join(rel).components().collect()
     }
 
     fn position(&self, name: &str) -> Option<usize> {
@@ -154,7 +159,7 @@ impl Vault {
 
     pub fn rename(&mut self, i: usize, new_name: &str) -> std::io::Result<usize> {
         let new_name = clean_name(new_name);
-        let path = self.root.join(format!("{new_name}.md"));
+        let path = self.file(&format!("{new_name}.md"));
         // Changing only upper/lower case points at the same file on Windows, so that one is fine.
         if path.exists() && !self.notes[i].name.eq_ignore_ascii_case(&new_name) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a note with that name already exists"));
@@ -169,6 +174,35 @@ impl Vault {
         Ok(self.resorted(&new_name))
     }
 
+    /// Rename or move a folder with everything in it. Never merges it into one that is already there.
+    pub fn rename_folder(&mut self, old: &str, new: &str) -> std::io::Result<()> {
+        let to = self.file(new);
+        if to.exists() && !old.eq_ignore_ascii_case(new) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a folder with that name already exists"));
+        }
+        if let Some(dir) = to.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::rename(self.file(old), &to)?;
+        let inside = |p: &str| p.strip_prefix(old).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| format!("{new}{r}"));
+        for k in 0..self.notes.len() {
+            // (A note beside the folder may have the folder's name.)
+            if let Some(name) = inside(&self.notes[k].name).filter(|_| self.notes[k].name != old) {
+                self.notes[k].path = self.file(&format!("{name}.md"));
+                self.notes[k].name = name;
+            }
+        }
+        for p in self.files.iter_mut().chain(self.folders.iter_mut()) {
+            if let Some(new) = inside(p) {
+                *p = new;
+            }
+        }
+        self.add_folders(&format!("{new}/x"));
+        self.notes.sort_by_key(|n| n.name.to_lowercase());
+        self.rev += 1;
+        Ok(())
+    }
+
     /// The notes whose [[links]] point at note `i`, with their text as it should be once `i` is called `new_name`.
     pub fn link_edits(&self, i: usize, new_name: &str) -> Vec<(String, String)> {
         let new_name = clean_name(new_name);
@@ -177,6 +211,19 @@ impl Vault {
         // The bare title is enough unless another note has the same one.
         let unique = !self.notes.iter().enumerate().any(|(k, n)| k != i && n.title().eq_ignore_ascii_case(title));
         let new = if unique { title } else { &new_name };
+        self.relinked(|target| (target.rsplit('/').next().unwrap().to_lowercase() == old && self.find(target) == Some(i)).then(|| new.to_string()))
+    }
+
+    /// The same for links that name `folder`, once it is called `new_name`.
+    pub fn folder_link_edits(&self, folder: &str, new_name: &str) -> Vec<(String, String)> {
+        self.relinked(|target| {
+            let (head, rest) = (target.get(..folder.len())?, target.get(folder.len()..)?);
+            (rest.starts_with('/') && head.to_lowercase() == folder.to_lowercase()).then(|| format!("{new_name}{rest}"))
+        })
+    }
+
+    /// Notes in which `new` gives some link another target, with their text after that.
+    fn relinked(&self, new: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for n in &self.notes {
             let (mut text, mut rest, mut hit) = (String::new(), n.text.as_str(), false);
@@ -185,8 +232,8 @@ impl Vault {
                 rest = &rest[k + 2..];
                 let end = rest.find(['|', '#', ']', '\n']).unwrap_or(rest.len());
                 let target = rest[..end].trim().trim_end_matches(".md");
-                if target.rsplit('/').next().unwrap().to_lowercase() == old && self.find(target) == Some(i) {
-                    text.push_str(new);
+                if let Some(t) = new(target).filter(|t| t != target) {
+                    text.push_str(&t);
                     rest = &rest[end..];
                     hit = true;
                 }
@@ -255,7 +302,7 @@ fn collect(root: &Path, dir: &Path, v: &mut Vault) {
             let Ok(text) = fs::read_to_string(&p) else { continue };
             v.notes.push(Note { name: rel[..rel.len() - 3].to_string(), modified: disk_time(&p), path: p, text, unsaved: false });
         } else {
-            v.files.push((rel, disk_time(&p)));
+            v.files.push(rel);
         }
     }
 }

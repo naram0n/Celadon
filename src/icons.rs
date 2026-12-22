@@ -1,10 +1,23 @@
-//! Line icons drawn with the painter (24 x 24 design grid, like the original's icon set), so no emoji or icon fonts are needed.
+//! Line icons drawn with the painter (24 x 24 design grid, like the original's icon set), so they stay sharp at any size.
+//! Any other Lucide icon comes from the bundled icon font (`lucide/`, ISC license).
 //!
 //! Each icon is a tiny path script: `M x y` starts a line, `L x y` continues it, `Z` closes it,
 //! `A cx cy r a0 a1` adds an arc (degrees, screen y points down), `C cx cy r` strokes a circle,
 //! `D cx cy r` fills a dot and `R x0 y0 x1 y1 r` strokes a rounded box.
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
+use std::sync::OnceLock;
+
+const UNKNOWN: &str = "R 4 4 20 20 2";
+
+/// Every Lucide icon, by name, with its character in the icon font.
+pub fn library() -> &'static [(String, char)] {
+    static ALL: OnceLock<Vec<(String, char)>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let codes: std::collections::BTreeMap<String, u32> = serde_json::from_str(include_str!("lucide/codepoints.json")).unwrap_or_default();
+        codes.into_iter().filter_map(|(name, c)| Some((name, char::from_u32(c)?))).collect()
+    })
+}
 
 fn script(name: &str) -> &'static str {
     match name {
@@ -41,7 +54,6 @@ fn script(name: &str) -> &'static str {
         "rotate-ccw" => "A 12 12 9 200 500 M 3 3 L 3 9 L 9 9",
         "more-vertical" => "D 12 5 1.5 D 12 12 1.5 D 12 19 1.5",
         "chevrons-up-down" => "M 7 15 L 12 20 L 17 15 M 7 9 L 12 4 L 17 9",
-        "help" => "C 12 12 10 M 9.1 9 A 12 10 3 200 390 L 12 13 L 12 13.6 D 12 17 1.1",
         "heading-n" => "M 3 5 L 3 18 M 11 5 L 11 18 M 3 11.5 L 11 11.5 M 15 10 L 15 18 M 15 13 A 18 13 3 180 360 L 21 18",
         "box" => "M 12 2 L 21 7 L 21 17 L 12 22 L 3 17 L 3 7 Z M 3.3 7.2 L 12 12 L 20.7 7.2 M 12 22 L 12 12",
         "text-code" => "M 6 7 L 6 5 L 16 5 L 16 7 M 11 5 L 11 19 M 9 19 L 13 19 C 20.5 5 1.6 M 5 12 L 2 15 L 5 18 M 17 12 L 20 15 L 17 18",
@@ -82,20 +94,28 @@ fn script(name: &str) -> &'static str {
         "star" => "M 12 2 L 15.1 8.3 L 22 9.3 L 17 14.1 L 18.2 21 L 12 17.8 L 5.8 21 L 7 14.1 L 2 9.3 L 8.9 8.3 Z",
         "goal" => "M 12 13 L 12 2 L 20 6 L 12 10 A 12 12 9 -100 -405 M 8 10 A 12 13 5 -140 -400",
         "lightbulb" => "M 15 14 A 12 8 6 50 -230 L 9 14 L 9 16 M 9 18 L 15 18 M 10 22 L 14 22 M 15 14 L 15 16",
-        "martini" => "M 8 22 L 16 22 M 12 11 L 12 22 M 19 3 L 12 11 L 5 3 Z",
         "sidebar" => "R 2 4 22 20 3 M 7 8 L 7 16",
         "eye-off" => "M 2 12 A 12 20 13 230 310 M 22 12 A 12 4 13 50 130 M 3 3 L 21 21",
         "check" => "M 20 6 L 9 17 L 4 12",
         "puzzle" => "R 4 7 18 21 2 M 9 7 A 11 5 2 180 0 M 18 12 A 20 14 2 270 450",
         "image" => "R 3 3 21 21 2 C 9 9 2 M 21 15 L 16 10 L 5 21",
         "play" => "M 6 3 L 20 12 L 6 21 Z",
-        _ => "R 4 4 20 20 2",
+        _ => UNKNOWN,
     }
 }
 
 /// Draw icon `name` inside `rect` (square works best).
 pub fn paint(p: &egui::Painter, rect: Rect, name: &str, color: Color32) {
-    let s = rect.width().min(rect.height()) / 24.0;
+    let size = rect.width().min(rect.height());
+    let script = script(name);
+    if script == UNKNOWN {
+        let all = library();
+        if let Ok(k) = all.binary_search_by(|i| i.0.as_str().cmp(name)) {
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, all[k].1, egui::FontId::new(size, egui::FontFamily::Name("lucide".into())), color);
+            return;
+        }
+    }
+    let s = size / 24.0;
     let o = rect.center() - Vec2::splat(12.0 * s);
     let pt = |x: f32, y: f32| Pos2::new(o.x + x * s, o.y + y * s);
     let stroke = Stroke::new((s * 1.9).max(1.1), color);
@@ -110,7 +130,7 @@ pub fn paint(p: &egui::Painter, rect: Rect, name: &str, color: Color32) {
         }
         path.clear();
     };
-    let words: Vec<&str> = script(name).split_whitespace().collect();
+    let words: Vec<&str> = script.split_whitespace().collect();
     let mut i = 0;
     let n = |i: &mut usize| {
         *i += 1;
@@ -159,7 +179,7 @@ pub fn paint(p: &egui::Painter, rect: Rect, name: &str, color: Color32) {
     flush(&mut path, false);
 }
 
-/// A clickable square icon button with a hover background. `label` is what screen readers announce.
+/// A clickable square icon button with a hover background. `label` is its tooltip and what screen readers announce.
 pub fn button(ui: &mut egui::Ui, name: &str, label: &str, size: f32, color: Color32, hover_bg: Color32, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     if on || resp.hovered() {
@@ -167,14 +187,14 @@ pub fn button(ui: &mut egui::Ui, name: &str, label: &str, size: f32, color: Colo
     }
     paint(ui.painter(), rect.shrink(size * 0.22), name, color);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    resp
+    resp.on_hover_text(label)
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn every_script_parses() {
-        let used = crate::editor::COMMANDS.iter().map(|c| c.icon).chain(["sidebar", "folder-open", "clock", "chevron-right", "more-vertical", "more-horizontal", "trash", "rotate-ccw", "scan-eye", "heading-n", "box", "text-code", "help", "star", "goal", "lightbulb", "sticky-note", "martini", "pencil-line"]);
+        let used = crate::editor::COMMANDS.iter().map(|c| c.icon).chain(["sidebar", "folder-open", "clock", "chevron-right", "more-vertical", "more-horizontal", "trash", "rotate-ccw", "scan-eye", "heading-n", "box", "text-code", "star", "goal", "lightbulb", "sticky-note", "pencil-line"]);
         for name in used {
             let s = super::script(name);
             assert_ne!(s, super::script("missing"), "{name} has no drawing");

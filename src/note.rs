@@ -17,6 +17,8 @@ pub struct Live {
     serial: u64,
     /// Where it was clicked, from its top left corner: the cursor goes there once the text is laid out.
     click: Option<Vec2>,
+    /// While the mouse is held after a drag: where the selection started (`usize::MAX` until `click` is placed).
+    drag: Option<usize>,
 }
 
 /// Where the cursor goes when typing starts in a piece.
@@ -24,7 +26,14 @@ enum At {
     End,
     Char(usize),
     Click(Vec2),
+    /// Like `Click`, and a selection follows the mouse from there.
+    Drag(Vec2),
     All,
+}
+
+#[cfg(test)]
+pub fn selection(ctx: &egui::Context, eid: egui::Id) -> Option<(usize, usize)> {
+    cursor(ctx, eid)
 }
 
 fn cursor(ctx: &egui::Context, eid: egui::Id) -> Option<(usize, usize)> {
@@ -33,7 +42,7 @@ fn cursor(ctx: &egui::Context, eid: egui::Id) -> Option<(usize, usize)> {
     Some((a.min(b), a.max(b)))
 }
 
-fn set_cursor(ctx: &egui::Context, eid: egui::Id, a: usize, b: usize) {
+pub fn set_cursor(ctx: &egui::Context, eid: egui::Id, a: usize, b: usize) {
     let mut st = TextEditState::load(ctx, eid).unwrap_or_default();
     st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
     st.store(ctx, eid);
@@ -85,7 +94,12 @@ impl App {
         }
         let len = text[range.clone()].chars().count();
         self.serial += 1;
-        self.live = Some(Live { range, serial: self.serial, click: if let At::Click(v) = at { Some(v) } else { None } });
+        let (click, drag) = match at {
+            At::Click(v) => (Some(v), None),
+            At::Drag(v) => (Some(v), Some(usize::MAX)),
+            _ => (None, None),
+        };
+        self.live = Some(Live { range, serial: self.serial, click, drag });
         let (a, b) = match at {
             At::Char(c) => (c, c),
             At::All => (0, len),
@@ -147,6 +161,9 @@ impl App {
                 self.begin_last(ui.ctx(), i);
             }
         }
+        // Under everything else on the page, so it only gets the clicks nothing else takes.
+        let empty = ui.interact(ui.max_rect(), egui::Id::unique("note-empty"), egui::Sense::click()).clicked();
+        let piece = self.serial;
         let mut area = egui::ScrollArea::vertical().id_salt(("note", &self.vault.notes[i].name)).auto_shrink([false, false]);
         if std::mem::take(&mut self.to_top) {
             area = area.vertical_scroll_offset(0.0);
@@ -180,6 +197,17 @@ impl App {
                 });
             });
         });
+        // A click on empty space unselects, like the original.
+        if empty && self.editing {
+            let eid = self.editor_id(i);
+            if let Some((_, end)) = cursor(ui.ctx(), eid).filter(|c| c.0 != c.1) {
+                set_cursor(ui.ctx(), eid, end, end);
+            }
+        } else if empty && self.serial == piece {
+            self.live = None;
+            self.slash = None;
+            ui.ctx().request_repaint();
+        }
         // Last, because both can change which note `i` is.
         if let Some(k) = command {
             self.accept_slash(ui.ctx(), i, k);
@@ -297,9 +325,19 @@ impl App {
                 tick = Some(line);
                 continue;
             }
+            // Dragging over formatted text selects it, like the original: the piece turns into text with the selection in it.
+            let plugin_block = opts.plugins && graphs::LANGS.contains(&lang.as_str());
+            // Not while a window above is dragged: it moves off the place where the mouse went down, so that looks free.
+            let ours = ctx.dragged_id().and_then(|d| ctx.read_response(d)).is_none_or(|d| d.layer_id == ui.layer_id());
+            let drag_origin = ctx.input(|q| q.pointer.press_origin().filter(|_| ours && q.pointer.primary_down() && q.pointer.is_decidedly_dragging()));
+            if let Some(o) = drag_origin.filter(|&o| !plugin_block && begin.is_none() && rect.contains(o) && clip.contains(o) && ctx.layer_id_at(o) == Some(ui.layer_id())) {
+                if self.live.as_ref().is_none_or(|l| l.drag.is_none()) {
+                    begin = Some((r.clone(), At::Drag(o - rect.min)));
+                }
+            }
             let Some(pos) = ctx.pointer_latest_pos().filter(|&q| rect.contains(q) && clip.contains(q) && ctx.layer_id_at(q) == Some(ui.layer_id())) else { continue };
             // Plugin blocks have clicks of their own, so they get an edit button; anything else is edited by clicking it.
-            if opts.plugins && graphs::LANGS.contains(&lang.as_str()) {
+            if plugin_block {
                 let b = Rect::from_min_size(rect.right_top() + Vec2::new(-34.0, 8.0), Vec2::splat(26.0));
                 let resp = ui.interact(b, id.with("edit"), egui::Sense::click());
                 ui.painter().rect_filled(b, 4.0, if resp.hovered() { pal().hover } else { pal().panel });
@@ -478,7 +516,7 @@ impl App {
             if !self.editing {
                 go = self.live_keys(&ctx, i, eid);
             }
-        } else if !self.editing && ctx.memory(|m| m.focused().is_none()) && self.palette.is_none() && self.settings.is_none() && !self.confirm_delete {
+        } else if !self.editing && ctx.memory(|m| m.focused().is_none()) && self.palette.is_none() && self.settings.is_none() && self.confirm_delete.is_none() && self.ask.is_none() {
             // (egui has already taken the keyboard away.)
             leave = ctx.input_mut(|q| q.consume_key(Modifiers::NONE, Key::Escape));
         }
@@ -496,15 +534,38 @@ impl App {
         let before = cursor(&ctx, eid);
         let selected = TextEditState::load(&ctx, eid).and_then(|s| s.cursor.char_range()).filter(|r| r.primary != r.secondary);
         let mut text = self.typed(i).to_string();
-        let edit = egui::TextEdit::multiline(&mut text).id(eid).font(FontId::proportional(self.set.font_size)).frame(egui::Frame::NONE).margin(egui::Margin::ZERO);
+        // Reading view keeps the text formatted while typing (Live Preview). Until a click is placed, no marks show, so the
+        // click lands where it was on the formatted text.
+        let sel = before.filter(|_| self.live.as_ref().is_none_or(|l| l.click.is_none()));
+        let size = self.set.font_size;
+        let bionic = self.set.is(F::Bionic).then_some(0.2 + 0.1 * self.set.fixation as f32);
+        let mut live_preview = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+            let mut job = markdown::live_job(buf.as_str(), size, sel, bionic);
+            job.wrap.max_width = wrap;
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+        let mut edit = egui::TextEdit::multiline(&mut text).id(eid).font(FontId::proportional(size)).frame(egui::Frame::NONE).margin(egui::Margin::ZERO);
+        if !self.editing {
+            edit = edit.layouter(&mut live_preview);
+        }
         let mut out = edit.desired_width(f32::INFINITY).desired_rows(if self.editing { 24 } else { 1 }).lock_focus(true).show(ui);
         if out.response.changed() {
             self.set_typed(i, &text);
         }
+        // The marks follow the cursor: draw again when it moved.
+        if !self.editing && out.cursor_range.map(|r| (r.primary.index.0.min(r.secondary.index.0), r.primary.index.0.max(r.secondary.index.0))) != before {
+            ctx.request_repaint();
+        }
         if let Some(v) = self.live.as_mut().and_then(|l| l.click.take()) {
             let c = out.galley.cursor_from_pos(v);
             set_cursor(&ctx, eid, c.index.0, c.index.0);
+            if let Some(l) = self.live.as_mut().filter(|l| l.drag == Some(usize::MAX)) {
+                l.drag = Some(c.index.0);
+            }
             ctx.request_repaint();
+        }
+        if !self.editing {
+            self.drag_select(&ctx, i, eid, &out);
         }
         if self.set.is(F::Numbers) {
             let mut n = first;
@@ -565,6 +626,41 @@ impl App {
             }
         }
         self.slash_menu(&ctx, i, &out, pick)
+    }
+
+    /// While a drag is held in reading view, the selection follows the mouse, and the pieces above and below join the
+    /// text being typed in as the mouse reaches them, so a selection can cover several of them.
+    fn drag_select(&mut self, ctx: &egui::Context, i: usize, eid: egui::Id, out: &egui::text_edit::TextEditOutput) {
+        let (held, origin, p) = ctx.input(|q| (q.pointer.primary_down(), q.pointer.press_origin(), q.pointer.latest_pos()));
+        let Some(l) = self.live.as_mut() else { return };
+        if !held {
+            l.drag = None;
+            return;
+        }
+        // A drag that began inside this text box.
+        if l.drag.is_none() && out.response.response.drag_started() {
+            l.drag = origin.map(|o| out.galley.cursor_from_pos(o - out.galley_pos).index.0);
+        }
+        let (Some(anchor), Some(p)) = (l.drag.filter(|&a| a != usize::MAX), p) else { return };
+        let c = out.galley.cursor_from_pos(p - out.galley_pos).index.0;
+        set_cursor(ctx, eid, anchor, c);
+        let r = l.range.clone();
+        let text = &self.vault.notes[i].text;
+        let rect = out.response.response.rect;
+        if p.y > rect.bottom() && r.end < text.len() {
+            let start = r.end + if text[r.end..].starts_with("\r\n") { 2 } else { 1 };
+            let end = self.block_at(i, start).end.max(start);
+            self.live.as_mut().unwrap().range = r.start..end;
+        } else if p.y < rect.top() && r.start > 0 {
+            let end = r.start - if text[..r.start].ends_with("\r\n") { 2 } else { 1 };
+            let start = self.block_at(i, end).start.min(end);
+            let shift = text[start..r.start].chars().count();
+            let l = self.live.as_mut().unwrap();
+            l.range = start..r.end;
+            l.drag = Some(anchor + shift);
+            set_cursor(ctx, eid, anchor + shift, c + shift);
+        }
+        ctx.request_repaint();
     }
 
     /// The menu under a "/query" right before the cursor (at the start of a line or after a space).
