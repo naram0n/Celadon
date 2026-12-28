@@ -1,4 +1,4 @@
-# Vault Notes
+# Celadon
 
 A local Markdown notes app written in Rust with eframe/egui. A vault is a plain folder of `.md` files; choose it with the vault name at the bottom left.
 
@@ -18,9 +18,9 @@ Shortcuts: `Ctrl+N` new note, `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+E` edi
 
 ## Plugins
 
-The plugin features are written in Rust; the app does not run JavaScript. Settings lists the original plugins by name; their own code is not part of this project. From a vault made with the original app, this app reads (and never changes) the custom sidebar icons and note widths. Icons you pick here and its other settings live in `%APPDATA%/vault-notes`. The icons are [Lucide](https://lucide.dev)'s (ISC license, `src/lucide/LICENSE`). The emoji are [Twemoji](https://github.com/discord/twemoji), copyright Twitter, Inc. and other contributors, licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) (`src/emoji/LICENSE-GRAPHICS`) and made into a vector font (`src/emoji/README.md`).
+The plugin features are written in Rust; the app does not run JavaScript. Settings lists the original plugins by name; their own code is not part of this project. From a vault made with the original app, this app reads (and never changes) the custom sidebar icons and note widths. Icons you pick here and its other settings live in `%APPDATA%/celadon`. The icons are [Lucide](https://lucide.dev)'s (ISC license, `src/lucide/LICENSE`). The emoji are [Twemoji](https://github.com/discord/twemoji), copyright Twitter, Inc. and other contributors, licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) (`src/emoji/LICENSE-GRAPHICS`) and made into a vector font (`src/emoji/README.md`).
 
-Warframe builds use the wiki data the Obsidian Graphs plugin saved in the vault (`wiki-cache.json`). Their pictures are downloaded from wiki.warframe.com with the system's `curl` the first time they are shown, then kept in `%APPDATA%/vault-notes/wiki-images`. The pictures of YouTube videos in a note come from i.ytimg.com the same way (`video-images`), and a video only loads YouTube's player (youtube-nocookie.com, on Windows inside the note, else in the browser) once it is clicked. Nothing else uses the network, and notes are never sent.
+Warframe builds use the wiki data the Obsidian Graphs plugin saved in the vault (`wiki-cache.json`). Their pictures are downloaded from wiki.warframe.com with the system's `curl` the first time they are shown, then kept in `%APPDATA%/celadon/wiki-images`. The pictures of YouTube videos in a note come from i.ytimg.com the same way (`video-images`), and a video only loads YouTube's player (youtube-nocookie.com, on Windows inside the note, else in the browser) once it is clicked. Nothing else uses the network, and notes are never sent.
 
 `MECHANICS.md` lists where sizes, colors and formulas come from.
 
@@ -31,4 +31,4 @@ cargo build --release
 cargo test
 ```
 
-`vault-notes --screenshot out.png` draws a sample vault, saves a picture and exits.
+`celadon --screenshot out.png` draws a sample vault, saves a picture and exits.

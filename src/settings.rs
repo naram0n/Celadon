@@ -167,7 +167,7 @@ impl Default for Settings {
 }
 
 pub fn app_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME")).map(|d| PathBuf::from(d).join("vault-notes"))
+    std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME")).map(|d| PathBuf::from(d).join("celadon"))
 }
 
 /// "Ctrl+Shift+K" to a shortcut; `show_keys` is the way back.
@@ -533,7 +533,7 @@ impl App {
         let s = &mut self.set;
         match *page {
             Page::General => {
-                row(ui, &format!("Version {}", env!("CARGO_PKG_VERSION")), "Vault Notes keeps your notes on this computer.", |_| {});
+                row(ui, &format!("Version {}", env!("CARGO_PKG_VERSION")), "Celadon keeps your notes on this computer.", |_| {});
                 row(ui, "Vault folder", "Any folder of Markdown files works, including a vault made with the original app. These settings stay in this app's own folder.", |ui| {
                     let go = button(ui, "Open");
                     let r = ui.add(egui::TextEdit::singleline(&mut self.vault_input).background_color(p.panel).desired_width(190.0));

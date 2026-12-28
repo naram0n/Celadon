@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn reads_the_vaults_plugin_settings() {
-        let vault = std::env::temp_dir().join(format!("vault-notes-plugins-{}", std::process::id()));
+        let vault = std::env::temp_dir().join(format!("celadon-plugins-{}", std::process::id()));
         for (plugin, text) in [
             ("custom-sidebar-icons", r##"{"fileExplorer":{"folders":{"A/B":{"icon":"goal","color":"#ff0000"}},"files":{"N.md":{"icon":"star","color":""}}}}"##),
             ("custom-note-width", r#"{"localOverrides":{"N.md":{"value":67,"unit":"%"},"P.md":{"value":500,"unit":"px"}}}"#),

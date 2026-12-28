@@ -597,6 +597,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "celadon"
+version = "0.4.0"
+dependencies = [
+ "eframe",
+ "emojis",
+ "fontique",
+ "image",
+ "serde_json",
+ "unicode_names2",
+ "windows",
+ "windows-core",
+ "wry",
+]
+
+[[package]]
 name = "cesu8"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3967,21 +3982,6 @@ dependencies = [
  "js-sys",
  "serde_core",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "vault-notes"
-version = "0.4.0"
-dependencies = [
- "eframe",
- "emojis",
- "fontique",
- "image",
- "serde_json",
- "unicode_names2",
- "windows",
- "windows-core",
- "wry",
 ]
 
 [[package]]

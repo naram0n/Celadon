@@ -310,7 +310,7 @@ fn disk_time(p: &Path) -> SystemTime {
 /// Replace a file in one step, so a crash or power cut leaves the old text or the new, never half of it.
 pub fn write_safe(path: &Path, text: &str) -> std::io::Result<()> {
     let path = &fs::canonicalize(path).unwrap_or_else(|_| path.into()); // a link stays a link
-    let part = path.with_file_name(format!(".vault-notes-{}.part", std::process::id()));
+    let part = path.with_file_name(format!(".celadon-{}.part", std::process::id()));
     let mut f = fs::File::create(&part)?;
     // The new file stands for the old one: same creation date, same permissions.
     if let Ok(old) = fs::metadata(path) {
@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn vault_round_trip() {
-        let dir = std::env::temp_dir().join(format!("vault-notes-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("celadon-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut v = Vault::open(dir.clone()).unwrap();
         v.create("A", "links to [[B]]").unwrap();
@@ -421,7 +421,7 @@ mod tests {
 
     #[test]
     fn other_programs_changes_are_kept() {
-        let dir = std::env::temp_dir().join(format!("vault-notes-other-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("celadon-other-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut v = Vault::open(dir.clone()).unwrap();
         for n in ["Old", "Gone", "Typed"] {

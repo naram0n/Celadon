@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn every_kind_of_picture_loads() {
-        let dir = std::env::temp_dir().join(format!("vault-notes-pictures-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("celadon-pictures-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let img = image::DynamicImage::from(image::RgbImage::from_pixel(40, 20, image::Rgb([200, 10, 10])));
         for name in ["a.png", "a.jpg", "a.webp", "a.gif"] {

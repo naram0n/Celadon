@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window behind the app
-//! Vault Notes: a local Markdown notes app laid out like the person's vault: a drill-down explorer with search,
+//! Celadon: a local Markdown notes app laid out like the person's vault: a drill-down explorer with search,
 //! an editing toolbar, "/" commands, a command palette, graph code blocks and their plugins' features.
 
 mod blocks;
@@ -69,7 +69,7 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
 
-    let mut viewport = egui::ViewportBuilder::default().with_title("Vault Notes").with_inner_size([1440.0, 860.0]).with_min_inner_size([640.0, 400.0]);
+    let mut viewport = egui::ViewportBuilder::default().with_title("Celadon").with_inner_size([1440.0, 860.0]).with_min_inner_size([640.0, 400.0]);
     let mut options = eframe::NativeOptions::default();
     if screenshot.is_some() {
         viewport = viewport.with_active(false);
@@ -81,7 +81,7 @@ fn main() -> eframe::Result {
     options.viewport = if screenshot.is_some() { viewport } else { viewport.with_maximized(true) };
     options.renderer = eframe::Renderer::Glow; // opens the window ~0.3 s sooner than wgpu
     eframe::run_native(
-        "Vault Notes",
+        "Celadon",
         options,
         Box::new(move |cc| {
             fonts(&cc.egui_ctx);
@@ -280,12 +280,12 @@ fn last_vault_file() -> Option<PathBuf> {
 /// Throwaway folder for the sample vault a screenshot uses.
 fn shot_dir() -> PathBuf {
     // (Per thread too, for tests that run side by side.)
-    std::env::temp_dir().join(format!("vault-notes-shot-{}-{:?}", std::process::id(), std::thread::current().id()))
+    std::env::temp_dir().join(format!("celadon-shot-{}-{:?}", std::process::id(), std::thread::current().id()))
 }
 
 fn default_vault() -> PathBuf {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(|| ".".into());
-    home.join("Documents").join("Vault Notes")
+    home.join("Documents").join("Celadon")
 }
 
 impl App {
@@ -1661,7 +1661,7 @@ mod tests {
         app.select(Some(ideas), false);
         app.vault.notes[a].modified = SystemTime::UNIX_EPOCH;
         app.select(Some(a), false);
-        app.open_vault(std::env::temp_dir().join("vault-notes-not-opened"));
+        app.open_vault(std::env::temp_dir().join("celadon-not-opened"));
         assert_eq!((app.vault.notes[a].text.as_str(), app.vault.notes[a].unsaved), ("new", true));
         assert_eq!(app.vault.notes[ideas].modified, before);
         let copy = app.vault.rescue(a, None).unwrap();
