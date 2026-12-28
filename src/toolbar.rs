@@ -24,9 +24,10 @@ const GRAPHS: [(&str, &str, &str); 6] = [
     ("circle-dot", "Nested circles", "ins:graph-nested"),
     ("grid-3x3", "Grid", "ins:graph-grid"),
 ];
-const SPECIAL: [(&str, &str, &str); 3] = [
+const SPECIAL: [(&str, &str, &str); 4] = [
     ("chart-network", "Sankey diagram", "ins:sankey"),
     ("swords", "Warframe build", "ins:warframe-build"),
+    ("clapperboard", "Media backlog", "ins:media-tracker"),
     ("palette", "Color palette", "ins:palette"),
 ];
 
@@ -205,13 +206,14 @@ impl App {
     /// The ribbon, and the arrow in its lower right corner that folds and unfolds it.
     pub fn toolbar(&mut self, ui: &mut Ui) {
         let end = ui.max_rect().max;
-        let (icon, tip) = if self.folded { ("chevron-down", "Show the toolbar") } else { ("chevron-up", "Hide the toolbar") };
-        if !self.folded {
+        let (icon, tip) = if self.set.folded { ("chevron-down", "Show the toolbar") } else { ("chevron-up", "Hide the toolbar") };
+        if !self.set.folded {
             self.ribbon(ui);
         }
         let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(end - Vec2::new(28.0, FOLDED), end)));
         if icons::button(&mut corner, icon, tip, FOLDED, pal().muted, pal().hover, false).clicked() {
-            self.folded = !self.folded;
+            self.set.folded = !self.set.folded;
+            self.save_settings();
             // Typing goes on where it was.
             self.type_on = self.editing || self.live.is_some();
             ui.ctx().request_repaint();
@@ -353,7 +355,7 @@ impl App {
                     row(ui, &mut |ui| {
                         ui.vertical(|ui| {
                             b.graphs(ui, "graphs", "bars", "Graphs", "Charts and diagrams", &GRAPHS);
-                            b.graphs(ui, "special", "sparkles", "Specialty", "Sankey diagrams, Warframe builds and color palettes", &SPECIAL);
+                            b.graphs(ui, "special", "sparkles", "Specialty", "Sankey diagrams, Warframe builds, media backlogs and color palettes", &SPECIAL);
                         });
                         ui.vertical(|ui| {
                             if b.has("attach") && wide(ui, "paperclip", "Link", false, None, "Link to a note").clicked() {

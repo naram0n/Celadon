@@ -18,6 +18,7 @@ pub struct Plugin {
 pub const NATIVE: &[(&str, &str)] = &[
     ("editing-toolbar", "The toolbar above notes: formatting, headings, text tools, lists and alignment."),
     ("obsidian-graphs", "Pie, scale, grid, Venn, nested circle and radar graphs, Sankey diagrams and Warframe builds in code blocks."),
+    ("media-backlog-tracker", "media-tracker code blocks show movies, TV, books and games as covers. Click one to change it."),
     ("cmdr", "The right-click menu while editing: List to Table, Bold, Italic, Insert table."),
     ("custom-note-width", "Note width slider in the status bar, kept per note."),
     ("url-into-selection", "Pasting a web link over selected text makes a Markdown link."),
@@ -74,6 +75,13 @@ pub fn sidebar_icons(vault: &Path) -> HashMap<String, (String, Option<Color32>)>
     out
 }
 
+/// Media Backlog Tracker's keys and the covers it found, as set in the vault.
+pub fn media_tracker(vault: &Path) -> crate::media::Data {
+    let d = data(vault, "media-backlog-tracker");
+    let covers = d["coverCache"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+    crate::media::Data { keys: ["tmdbApiKey", "steamGridDbApiKey"].map(|k| d[k].as_str().unwrap_or("").to_string()), covers }
+}
+
 /// Custom Note Width's per-note widths (in %) as set in the vault.
 pub fn note_widths(vault: &Path) -> HashMap<String, f32> {
     let d = data(vault, "custom-note-width");
@@ -90,6 +98,7 @@ mod tests {
         let vault = std::env::temp_dir().join(format!("celadon-plugins-{}", std::process::id()));
         for (plugin, text) in [
             ("custom-sidebar-icons", r##"{"fileExplorer":{"folders":{"A/B":{"icon":"goal","color":"#ff0000"}},"files":{"N.md":{"icon":"star","color":""}}}}"##),
+            ("media-backlog-tracker", r#"{"tmdbApiKey":"k","coverCache":{"game:a:":"https://x/y.png","game:b:":null}}"#),
             ("custom-note-width", r#"{"localOverrides":{"N.md":{"value":67,"unit":"%"},"P.md":{"value":500,"unit":"px"}}}"#),
         ] {
             let dir = vault.join(".obsidian/plugins").join(plugin);
@@ -99,6 +108,8 @@ mod tests {
         let icons = sidebar_icons(&vault);
         assert_eq!(icons["A/B"], ("goal".to_string(), Some(Color32::from_rgb(255, 0, 0))));
         assert_eq!(icons["N.md"], ("star".to_string(), None));
+        let media = media_tracker(&vault);
+        assert_eq!((media.keys, media.covers.len()), (["k".to_string(), String::new()], 1));
         assert_eq!(note_widths(&vault), HashMap::from([("N".to_string(), 67.0)]));
         assert!(sidebar_icons(Path::new("nowhere")).is_empty());
         let known = installed(Path::new("nowhere"));

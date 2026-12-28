@@ -13,6 +13,8 @@ pub enum Source {
     /// The picture of a YouTube video, by the video's id. Downloaded once, too.
     Video(String),
     File(PathBuf),
+    /// The cover of an item in a media backlog, by its key. Found and downloaded once, too.
+    Cover(String),
 }
 
 /// A picture as it is shown: where it comes from, its longest side, and whether it is drawn without color.
@@ -72,9 +74,19 @@ pub fn get(ctx: &egui::Context, source: Source, max: u32, gray: bool) -> Pic {
     Pic::Loading
 }
 
-/// The wiki's address for a file. The same text is a safe file name: "/", ":" and the like are written as %2F and %3A.
+/// Look again for covers that weren't found, with another key or vault.
+pub fn retry_covers() {
+    loader().pics.lock().unwrap().retain(|k, p| !matches!((&k.0, p), (Source::Cover(_), Pic::Failed)));
+}
+
+/// Text for an address, or a file name: "/", ":" and the like are written as %2F and %3A.
+pub fn percent(text: &str) -> String {
+    text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.!~'()".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// The wiki's address for a file. The same text is a safe file name.
 fn escaped(file: &str) -> String {
-    file.replace(' ', "_").bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.!~'()".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    percent(&file.replace(' ', "_"))
 }
 
 fn load((source, max, gray): &Key) -> Option<ColorImage> {
@@ -85,6 +97,23 @@ fn load((source, max, gray): &Key) -> Option<ColorImage> {
             kept("wiki-images", &format!("https://wiki.warframe.com/images/{name}"), &name, &format!("{name}.{max}{gray}.part"))?
         }
         Source::Video(id) => kept("video-images", &format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"), &format!("{id}.jpg"), &format!("{id}.part"))?,
+        // shortcut: covers stay in memory until the app closes (about 0.4 MB each), let old ones go when lists reach thousands
+        Source::Cover(key) => {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::hash::DefaultHasher::new();
+            key.hash(&mut h);
+            let dir = app_dir()?.join("covers");
+            let path = dir.join(format!("{:016x}.jpg", h.finish()));
+            if !path.exists() {
+                // Kept small: the originals are up to several MB each.
+                let img = image::load_from_memory(&crate::media::cover(key)?).ok()?;
+                let part = path.with_extension("part");
+                std::fs::create_dir_all(&dir).ok()?;
+                img.resize(400, 400, image::imageops::FilterType::Triangle).to_rgb8().save_with_format(&part, image::ImageFormat::Jpeg).ok()?;
+                std::fs::rename(part, &path).ok()?;
+            }
+            path
+        }
     };
     // By content, not by name: a ".png" is sometimes a renamed JPEG.
     let img = image::load_from_memory(&std::fs::read(path).ok()?).ok()?;
@@ -113,14 +142,33 @@ fn kept(folder: &str, url: &str, name: &str, part: &str) -> Option<PathBuf> {
 }
 
 /// Windows, macOS and most Linux systems come with curl, so the app needs no network code of its own.
-fn download(url: &str, part: &Path, to: &Path) -> Option<()> {
+fn curl() -> std::process::Command {
     let mut c = std::process::Command::new("curl");
-    c.args(["-sfL", "--proto", "=https", "--max-time", "30", "--max-filesize", "20000000", "-o"]).arg(part).arg(url);
+    c.args(["-sfL", "--proto", "=https", "--max-time", "30", "--max-filesize", "20000000"]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // no console window
     }
+    c
+}
+
+/// What is at `url`. The address and `key` go in through a pipe, because other programs can see a command's arguments.
+pub fn web(url: &str, key: Option<&str>) -> Option<Vec<u8>> {
+    use std::io::Write;
+    if !url.starts_with("https://") || url.contains(|c: char| c == '"' || c == '\\' || c.is_control()) {
+        return None;
+    }
+    let mut child = curl().args(["-K", "-"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().ok()?;
+    let header = key.map(|k| format!("header = \"Authorization: Bearer {k}\"\n")).unwrap_or_default();
+    child.stdin.take()?.write_all(format!("url = \"{url}\"\n{header}").as_bytes()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+fn download(url: &str, part: &Path, to: &Path) -> Option<()> {
+    let mut c = curl();
+    c.arg("-o").arg(part).arg(url);
     if !c.status().is_ok_and(|s| s.success()) {
         let _ = std::fs::remove_file(part);
         return None;

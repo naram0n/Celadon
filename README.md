@@ -9,6 +9,7 @@ A local Markdown notes app written in Rust with eframe/egui. A vault is a plain 
 - **Equations**: draw one with the mouse or a pen and it is written as LaTeX (reading the drawing needs Windows and happens on the computer itself). `$…$` and `$$…$$` are shown as real maths.
 - **Commands**: type `/` while editing, or `Ctrl+P` for the command palette.
 - **Graph blocks**: pie, scale, grid, Venn, nested circles, radar, Sankey and Warframe builds in code blocks, each with an Edit panel and notes. In a Warframe build, click a slot to pick a mod, arcane, ability or shard.
+- **Media backlog**: a `media-tracker` block turns a checklist like `- [ ] Dune (2021) #movie` (or `#tv`, `#book`, `#game`) into a wall of covers. Click a cover to edit it, right-click to mark it as done, and turn the mouse wheel to move sideways. Titles are sent to TMDB, SteamGridDB or Open Library to find covers; the first two need a free key (Settings, Media Backlog Tracker), or use the one the original plugin saved in the vault.
 - **Settings** in the original's layout: Editor, Files and links, Appearance, Hotkeys, core and community plugins. Only options that work here are listed, and a search box finds them.
 - The *Plugin Showcase* note in a new vault shows all of it.
 

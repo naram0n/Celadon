@@ -176,7 +176,6 @@ impl App {
         let paths: Vec<String> = entries.iter().map(|e| e.path.display().to_string()).collect();
         let arranging = self.arranging && here.is_some() && self.search.trim().is_empty();
         let mut arranged: Option<Vec<String>> = None;
-        let mut mark: Option<usize> = None;
         egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 10, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             if !top {
@@ -266,6 +265,21 @@ impl App {
                 }
             });
         };
+        let (mark, tab) = (std::cell::Cell::new(None), std::cell::Cell::new(None));
+        // The same for a note in a folder, in the bookmarks and in the search results.
+        let note_menu = |r: &egui::Response, i: usize| {
+            r.context_menu(|ui| {
+                if ui.button("Open in new tab").clicked() {
+                    tab.set(Some(i));
+                }
+                if self.set.is(F::Bookmarks) && ui.button(if self.bookmarked(i) { "Remove bookmark" } else { "Bookmark" }).clicked() {
+                    mark.set(Some(i));
+                }
+                if let Some(a) = self.item_menu(ui, false) {
+                    act.set(Some((a, self.vault.notes[i].name.clone(), false)));
+                }
+            });
+        };
         egui::ScrollArea::vertical().id_salt(("explorer", &here, q.is_empty())).auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 24 }).show(ui, |ui| {
                 if !q.is_empty() {
@@ -282,7 +296,7 @@ impl App {
                         if r.clicked() || r.middle_clicked() {
                             *open = Some((*i, ctrl || r.middle_clicked()));
                         }
-                        menu(&r, &n.name, false);
+                        note_menu(&r, *i);
                     });
                     return;
                 }
@@ -318,17 +332,7 @@ impl App {
                         return r;
                     }
                     if let Some(i) = e.note {
-                        r.context_menu(|ui| {
-                            if ui.button("Open in new tab").clicked() {
-                                *open = Some((i, true));
-                            }
-                            if self.set.is(F::Bookmarks) && ui.button(if self.bookmarked(i) { "Remove bookmark" } else { "Bookmark" }).clicked() {
-                                mark = Some(i);
-                            }
-                            if let Some(a) = self.item_menu(ui, false) {
-                                act.set(Some((a, self.vault.notes[i].name.clone(), false)));
-                            }
-                        });
+                        note_menu(&r, i);
                     }
                     if r.clicked() || r.middle_clicked() {
                         match e.note {
@@ -383,7 +387,10 @@ impl App {
         if let Some((a, name, folder)) = act.take() {
             self.act(a, name, folder);
         }
-        if let Some(i) = mark {
+        if let Some(i) = tab.get() {
+            *open = Some((i, true));
+        }
+        if let Some(i) = mark.get() {
             self.bookmark(i);
         }
         if let Some(f) = outside {

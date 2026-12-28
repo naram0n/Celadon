@@ -433,8 +433,8 @@ pub fn live_job(text: &str, body: f32, sel: Option<(usize, usize)>, bionic: Opti
             mark(&mut st, at..at + m.len(), m != "> " || !quoted || sa >= ls && sa < at + m.len());
             at += m.len();
         } else if let Some((num, _)) = numbered(t) {
-            mark(&mut st, at..at + num.len() + 2, true);
-            at += num.len() + 2;
+            mark(&mut st, at..at + num.len() + 1, true);
+            at += num.len() + 1;
         }
         if alone && words.start > 0 {
             // Drawn beside the text.
@@ -1195,6 +1195,10 @@ mod tests {
 
     #[test]
     fn live_preview_hides_marks_away_from_the_cursor() {
+        // A number just typed, with nothing after it yet.
+        for t in ["1. ", "12) ", "### Head\n1. "] {
+            assert_eq!(live_job(t, 16.0, None, None, None).text, t);
+        }
         // The text of each section that is drawn (not hidden).
         let shown = |t: &str, sel| {
             let job = live_job(t, 16.0, sel, None, None);

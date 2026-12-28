@@ -69,7 +69,7 @@ pub const FLAGS: [(F, &str, &str, &str, bool); 27] = [
 const HOTKEYS: [(&str, &str); 8] = [("app:new-note", "Ctrl+N"), ("app:palette", "Ctrl+P"), ("app:toggle-mode", "Ctrl+E"), ("app:close", "Ctrl+W"), ("app:home", "Ctrl+T"), ("bold", "Ctrl+B"), ("italic", "Ctrl+I"), ("app:settings", "Ctrl+Comma")];
 
 /// Community plugins with a settings page of their own.
-const PAGES: [(&str, &str); 2] = [("custom-note-width", "Custom Note Width"), ("editing-toolbar", "Editing Toolbar")];
+const PAGES: [(&str, &str); 3] = [("custom-note-width", "Custom Note Width"), ("editing-toolbar", "Editing Toolbar"), ("media-backlog-tracker", "Media Backlog Tracker")];
 
 /// The pages under "Options".
 const OPTIONS: [(Page, &str); 9] = [(Page::General, "General"), (Page::Editor, "Editor"), (Page::Files, "Files and links"), (Page::Appearance, "Appearance"), (Page::Home, "Home tab"), (Page::Random, "Random note"), (Page::Hotkeys, "Hotkeys"), (Page::Core, "Core plugins"), (Page::Community, "Community plugins")];
@@ -103,6 +103,8 @@ pub struct Settings {
     pub widths: Vec<(String, f32)>,
     pub disabled: Vec<String>,
     pub toolbar_hidden: Vec<String>,
+    /// The toolbar is folded up to its arrow, for every note.
+    pub folded: bool,
     /// Full paths of bookmarked notes, so every vault has its own.
     pub bookmarks: Vec<String>,
     /// Icons given to notes and folders: (full path, icon, color as #rrggbb or empty).
@@ -130,6 +132,8 @@ pub struct Settings {
     pub note_color: String,
     /// Folders the random note never comes from, separated by commas.
     pub random_skip: String,
+    /// Keys for covers from TMDB and SteamGridDB; empty for the ones in the vault.
+    pub media_keys: [String; 2],
 }
 
 impl Default for Settings {
@@ -146,6 +150,7 @@ impl Default for Settings {
             widths: Vec::new(),
             disabled: Vec::new(),
             toolbar_hidden: Vec::new(),
+            folded: false,
             bookmarks: Vec::new(),
             icons: Vec::new(),
             hotkeys: HOTKEYS.iter().map(|(c, k)| (c.to_string(), parse_keys(k).unwrap())).collect(),
@@ -162,6 +167,7 @@ impl Default for Settings {
             folder_color: String::new(),
             note_color: String::new(),
             random_skip: String::new(),
+            media_keys: Default::default(),
         }
     }
 }
@@ -228,6 +234,7 @@ impl Settings {
                 "width" => s.width = num(v, 10.0, 100.0, 50.0),
                 "disabled" => s.disabled = list(v),
                 "toolbar_hidden" => s.toolbar_hidden = list(v),
+                "toolbar_folded" => s.folded = v == "1",
                 "bookmarks" => s.bookmarks = list(v),
                 "icons" => s.icons = list(v).iter().filter_map(|e| e.rsplit_once('~').and_then(|(e, c)| e.rsplit_once('~').map(|(p, i)| (p.into(), i.into(), c.into())))).collect(),
                 "hotkeys" => s.hotkeys = list(v).iter().filter_map(|e| e.split_once('~').and_then(|(c, k)| Some((c.to_string(), parse_keys(k)?)))).collect(),
@@ -243,6 +250,8 @@ impl Settings {
                 "colors" => s.colors = list(v).iter().filter_map(|e| e.rsplit_once('~').map(|(p, c)| (p.into(), c.into()))).collect(),
                 "folder_color" => s.folder_color = v.into(),
                 "note_color" => s.note_color = v.into(),
+                "tmdb_key" => s.media_keys[0] = v.into(),
+                "steamgriddb_key" => s.media_keys[1] = v.into(),
                 "random_skip" => s.random_skip = v.into(),
                 "widths" => s.widths = list(v).iter().filter_map(|e| e.rsplit_once('~').and_then(|(n, w)| Some((n.to_string(), w.parse().ok()?)))).collect(),
                 _ => {
@@ -269,6 +278,7 @@ impl Settings {
             ("widths", self.widths.iter().map(|(n, w)| format!("{n}~{w}")).collect::<Vec<_>>().join("|")),
             ("disabled", self.disabled.join("|")),
             ("toolbar_hidden", self.toolbar_hidden.join("|")),
+            ("toolbar_folded", b(self.folded)),
             ("bookmarks", self.bookmarks.join("|")),
             ("icons", self.icons.iter().map(|(p, i, c)| format!("{p}~{i}~{c}")).collect::<Vec<_>>().join("|")),
             ("hotkeys", self.hotkeys.iter().map(|(c, k)| format!("{c}~{}", show_keys(k))).collect::<Vec<_>>().join("|")),
@@ -285,6 +295,8 @@ impl Settings {
             ("folder_color", self.folder_color.clone()),
             ("note_color", self.note_color.clone()),
             ("random_skip", self.random_skip.clone()),
+            ("tmdb_key", self.media_keys[0].clone()),
+            ("steamgriddb_key", self.media_keys[1].clone()),
         ];
         pairs.into_iter().chain(FLAGS.iter().zip(self.flags).map(|(f, on)| (f.1, b(on)))).map(|(k, v)| format!("{k}={v}\n")).collect()
     }
@@ -488,6 +500,9 @@ impl App {
             self.hits_for = None; // excluded folders may have changed
             self.save_settings();
         }
+        if self.set.media_keys != before.media_keys {
+            crate::media::open_vault(&self.vault.root, &self.set.media_keys);
+        }
         if let Some(v) = vault {
             self.open_vault(v.clone());
             // Only a vault that was picked is opened again next time.
@@ -657,6 +672,15 @@ impl App {
                     }
                 });
             }
+            Page::Plugin("media-backlog-tracker") => {
+                let from = "Leave empty to use the key saved in the vault by the original plugin.";
+                for (k, name, about) in [(0, "TMDB key", "For movie and TV covers. Free: themoviedb.org, Settings, API, \"API Key (v3 auth)\"."), (1, "SteamGridDB key", "For game covers. Free: steamgriddb.com, Preferences, API.")] {
+                    row(ui, name, &format!("{about} {from}"), |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut s.media_keys[k]).password(true).background_color(p.panel).desired_width(240.0));
+                    });
+                }
+                row(ui, "Covers", "Titles are sent to TMDB, SteamGridDB or Open Library (books, no key needed) to find covers, which are then kept on this computer.", |_| {});
+            }
             Page::Plugin(_) => {
                 s.flags(ui, &[F::Toolbar]);
                 heading(ui, "Toolbar commands");
@@ -726,7 +750,7 @@ mod tests {
     #[test]
     fn settings_survive_saving() {
         assert!(FLAGS.iter().enumerate().all(|(i, f)| f.0 as usize == i), "FLAGS is out of order");
-        let mut s = Settings { accent: [1, 2, 3], scheme: "system".into(), logo_size: 150.0, colors: vec![("C:\\v\\a~b".into(), "#00ff00".into())], note_color: "#0000ff".into(), names: vec![("C:\\v~1".into(), "My vault".into())], order: vec!["C:\\v\\b".into(), "C:\\v\\a.md".into()], excluded: "A, B/C".into(), widths: vec![("N".into(), 67.0)], bookmarks: vec!["C:\\v\\a=b.md".into()], icons: vec![("C:\\v\\a~b.md".into(), "star".into(), "#ff0000".into()), ("C:\\v\\c".into(), "".into(), "".into())], ..Default::default() };
+        let mut s = Settings { folded: true, accent: [1, 2, 3], scheme: "system".into(), logo_size: 150.0, colors: vec![("C:\\v\\a~b".into(), "#00ff00".into())], note_color: "#0000ff".into(), media_keys: ["a1".into(), "b2".into()], names: vec![("C:\\v~1".into(), "My vault".into())], order: vec!["C:\\v\\b".into(), "C:\\v\\a.md".into()], excluded: "A, B/C".into(), widths: vec![("N".into(), 67.0)], bookmarks: vec!["C:\\v\\a=b.md".into()], icons: vec![("C:\\v\\a~b.md".into(), "star".into(), "#ff0000".into()), ("C:\\v\\c".into(), "".into(), "".into())], ..Default::default() };
         s.flags = s.flags.map(|x| !x);
         s.hotkeys.push(("h1".into(), parse_keys("Ctrl+Alt+Shift+F5").unwrap()));
         assert_eq!(Settings::parse(&s.to_text()), s);

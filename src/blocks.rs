@@ -4,7 +4,7 @@
 use crate::graphs::{self, color, H, W};
 use crate::markdown::{self, Md};
 use crate::yaml::{self, kv, map, number, q, quoted, Y};
-use crate::{bold, icons, pal, sankey, warframe, Pal};
+use crate::{bold, icons, media, pal, sankey, warframe, Pal};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 
 pub fn handles(lang: &str) -> bool {
@@ -61,6 +61,9 @@ pub fn show(ui: &mut egui::Ui, lang: &str, body: &str, look: &Look, link: &mut O
         "radar-chart" => "radar",
         l => l.trim_start_matches("graph-"),
     };
+    if lang == "media-tracker" {
+        return media::show(ui, body, look);
+    }
     let mut st = ui.data_mut(|d| d.get_temp::<State>(look.id)).unwrap_or_default();
     if st.body.as_deref() != Some(body) {
         (st.y, st.ok) = read(kind, body);
@@ -73,23 +76,16 @@ pub fn show(ui: &mut egui::Ui, lang: &str, body: &str, look: &Look, link: &mut O
     let avail = ui.available_width();
     // A tenth smaller than the plugin draws them, as the owner asked.
     let w = if look.wide { avail * 0.65 } else { avail } * 0.9;
-    ui.add_space(6.0);
-    let at = Rect::from_min_size(ui.cursor().min + Vec2::new((avail - w) / 2.0, 0.0), Vec2::new(w, f32::INFINITY));
     let build = kind == "warframe-build";
-    let inner = ui.scope_builder(egui::UiBuilder::new().max_rect(at).id_salt(look.id), |ui| {
-        let pad = (w * if build { 0.026 } else { 0.0375 }).clamp(8.0, 100.0).round();
-        egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10.0).inner_margin(pad as i8).show(ui, |ui| {
-            ui.set_width(w - 2.0 * pad - 2.0);
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-            let changed = if build { warframe::show(ui, &p, &mut st, can, look, link) } else { graph(ui, &p, kind, &mut st, can, look, link) };
-            if look.edit && !st.ok {
-                ui.label(RichText::new("This block has text the editor can't read, so it can only be changed with the </> button.").size(12.0).color(p.faint));
-            }
-            changed && can
-        })
+    let pad = (w * if build { 0.026 } else { 0.0375 }).clamp(8.0, 100.0).round();
+    let inner = frame(ui, look.id, w, pad, |ui| {
+        let changed = if build { warframe::show(ui, &p, &mut st, can, look, link) } else { graph(ui, &p, kind, &mut st, can, look, link) };
+        if look.edit && !st.ok {
+            ui.label(RichText::new("This block has text the editor can't read, so it can only be changed with the </> button.").size(12.0).color(p.faint));
+        }
+        changed && can
     });
-    ui.add_space(6.0);
-    let mut new = inner.inner.inner.then(|| write(kind, &st.y));
+    let mut new = inner.inner.then(|| write(kind, &st.y));
     if st.editing && !was_editing {
         st.before = Some(body.to_string());
     }
@@ -112,6 +108,22 @@ pub fn show(ui: &mut egui::Ui, lang: &str, body: &str, look: &Look, link: &mut O
     }
     ui.data_mut(|d| d.insert_temp(look.id, st));
     ask.or(new.map(Edit::Text))
+}
+
+/// The box around every block: `w` wide, in the middle of the note.
+pub fn frame<R>(ui: &mut egui::Ui, id: egui::Id, w: f32, pad: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    let p = pal();
+    ui.add_space(6.0);
+    let at = Rect::from_min_size(ui.cursor().min + Vec2::new((ui.available_width() - w) / 2.0, 0.0), Vec2::new(w, f32::INFINITY));
+    let r = ui.scope_builder(egui::UiBuilder::new().max_rect(at).id_salt(id), |ui| {
+        egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10.0).inner_margin(pad as i8).show(ui, |ui| {
+            ui.set_width(w - 2.0 * pad - 2.0);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+            add(ui)
+        })
+    });
+    ui.add_space(6.0);
+    egui::InnerResponse::new(r.inner.inner, r.response)
 }
 
 /// The buttons in the corner of every graph: the trash can, and the one that shows the block's text.

@@ -481,6 +481,21 @@ mod tests {
             });
             assert!(hit, "no menu for a {}", if folder { "folder" } else { "note" });
         }
+        // A search result can be bookmarked, too: the second line of its menu.
+        app.search = "tomatoes".into();
+        frame(&ctx, &mut app, vec![]);
+        let hit = (12..30).any(|k| {
+            let at = Pos2::new(150.0, k as f32 * 10.0);
+            press(&ctx, &mut app, at, egui::PointerButton::Secondary);
+            if egui::Popup::is_any_open(&ctx) {
+                press(&ctx, &mut app, at + Vec2::new(20.0, 44.0), egui::PointerButton::Primary);
+            }
+            egui::Popup::close_all(&ctx);
+            !app.bookmarks().is_empty()
+        });
+        assert!(hit && app.bookmarks() == vec![app.hits[0].0]);
+        app.search.clear();
+        app.ask = None;
         // Rename: the old name is selected, so typing replaces it; Enter does it.
         app.act(Act::Rename, "Ideas".into(), false);
         frame(&ctx, &mut app, vec![]);

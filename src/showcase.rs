@@ -116,6 +116,14 @@ shards:
   - "Crimson: +25% Ability Strength"
 ```
 
+## Media Backlog Tracker
+```media-tracker
+- [ ] Dune (2021) #movie
+- [x] The Bear (2022) #tv
+- [ ] Project Hail Mary #book
+- [ ] Baldur's Gate 3 (2023) #game
+```
+
 ## Color Palette
 ```palette
 #264653, #2a9d8f, #e9c46a, #f4a261, #e76f51

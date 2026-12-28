@@ -14,6 +14,7 @@ mod math;
 mod note;
 mod pictures;
 mod player;
+mod media;
 mod plugins;
 mod sankey;
 mod settings;
@@ -238,8 +239,6 @@ struct App {
     focus_note: bool,
     /// Give the keyboard back to the text.
     type_on: bool,
-    /// The toolbar is folded up to its arrow; opening a note unfolds it.
-    folded: bool,
     to_top: bool,
     /// Zoom last frame, to notice Ctrl+plus and Ctrl+minus.
     zoom_seen: f32,
@@ -340,7 +339,6 @@ impl App {
             player: Default::default(),
             focus_note: false,
             type_on: false,
-            folded: false,
             to_top: false,
             zoom_seen: 1.0,
             brush: None,
@@ -404,6 +402,7 @@ impl App {
                 }
                 self.installed = None;
                 warframe::open_vault(&root);
+                media::open_vault(&root, &self.set.media_keys);
                 pictures::open_vault(&root, v.files.iter().cloned());
                 self.vault_widths = plugins::note_widths(&root);
                 // Older versions kept widths by name only: they go to the first vault opened that has the note.
@@ -491,7 +490,6 @@ impl App {
             self.tabs[self.active] = tab;
             self.active
         };
-        self.folded = false;
         self.history.truncate(self.hist_pos + 1);
         if self.history.last() != Some(&name) {
             self.history.push(name);
@@ -1148,7 +1146,7 @@ impl App {
             egui::Panel::top("header").exact_size(38.0).show_separator_line(false).frame(bg).show(ui, |ui| self.view_header(ui));
         }
         if self.current.is_some() && self.on("editing-toolbar") && self.set.is(F::Toolbar) {
-            egui::Panel::top("toolbar").exact_size(if self.folded { toolbar::FOLDED } else { toolbar::HEIGHT }).show_separator_line(false).frame(panel).show(ui, |ui| self.toolbar(ui));
+            egui::Panel::top("toolbar").exact_size(if self.set.folded { toolbar::FOLDED } else { toolbar::HEIGHT }).show_separator_line(false).frame(panel).show(ui, |ui| self.toolbar(ui));
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| match self.current {
             Some(i) => self.note_body(ui, i),

@@ -13,7 +13,7 @@ pub const H: f32 = 1290.0;
 pub const PIE_COLORS: [&str; 12] = ["#9fc5d5", "#d39399", "#ccd88a", "#9eda86", "#b8a6d9", "#e8b88e", "#8fd3c4", "#e3a6c9", "#a8b6e0", "#d9c68f", "#c4c4c4", "#f0a3a3"];
 const RADAR_COLORS: [&str; 7] = ["#4e79a7", "#e15759", "#59a14f", "#f28e2b", "#b07aa1", "#edc948", "#76b7b2"];
 
-pub const LANGS: [&str; 12] = ["graph-pie", "graph-scale", "graph-grid", "graph-venn", "graph-nested", "graph-radar", "radar-chart", "sankey", "sankeymatic", "warframe-build", "palette", "vid"];
+pub const LANGS: [&str; 13] = ["graph-pie", "graph-scale", "graph-grid", "graph-venn", "graph-nested", "graph-radar", "radar-chart", "sankey", "sankeymatic", "warframe-build", "media-tracker", "palette", "vid"];
 
 // ---------------------------------------------------------------- colors and drawing helpers
 

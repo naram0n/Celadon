@@ -439,6 +439,7 @@ impl App {
             opts.plugins = match lang.as_str() {
                 "vid" => true,
                 "palette" => self.on("color-palette"),
+                "media-tracker" => self.on("media-backlog-tracker"),
                 _ => self.on("obsidian-graphs"),
             };
             let is_graph = opts.plugins && blocks::handles(&lang);
@@ -1155,12 +1156,13 @@ mod tests {
         // The arrow folds the ribbon, the note moves up, and typing goes on.
         for (y, folded) in [(149.0, true), (89.0, false)] {
             click(&mut app, Pos2::new(1423.0, y));
-            assert_eq!(app.folded, folded);
+            assert_eq!(app.set.folded, folded);
             assert!(ctx.memory(|m| m.has_focus(app.editor_id(i))));
         }
-        app.folded = true;
+        app.set.folded = true;
         app.select(Some(i), false);
-        assert!(!app.folded, "an opened note shows the ribbon");
+        assert!(app.set.folded, "an opened note leaves the ribbon folded");
+        app.set.folded = false;
         app.begin_last(&ctx, i);
         write(&mut app);
         // Two symbols, one after the other.
