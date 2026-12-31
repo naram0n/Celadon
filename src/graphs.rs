@@ -24,7 +24,31 @@ pub fn color(s: &str) -> Option<Color32> {
         let v = u32::from_str_radix(&h, 16).ok()?;
         return (h.len() == 6).then(|| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8));
     }
-    Some(match s.to_lowercase().as_str() {
+    let s = s.to_lowercase();
+    if let Some(v) = s.strip_prefix("rgb").and_then(|r| r.trim_start_matches('a').strip_prefix('(')?.strip_suffix(')')) {
+        let mut n = v.split([',', ' ', '/']).filter(|x| !x.is_empty()).map(|x| match x.strip_suffix('%') {
+            Some(share) => share.parse::<f32>().map(|x| x * 2.55),
+            None => x.parse(),
+        });
+        let mut next = || n.next()?.ok().map(|x| x.round() as u8);
+        return Some(Color32::from_rgb(next()?, next()?, next()?));
+    }
+    // The web's names for colors; the common ones below have softer colors here.
+    const NAMES: &str = "aqua 00ffff aquamarine 7fffd4 beige f5f5dc bisque ffe4c4 blueviolet 8a2be2 brown a52a2a burlywood deb887 cadetblue 5f9ea0 chartreuse 7fff00 chocolate d2691e coral ff7f50 cornflowerblue 6495ed crimson dc143c \
+        darkblue 00008b darkcyan 008b8b darkgray a9a9a9 darkgrey a9a9a9 darkgreen 006400 darkkhaki bdb76b darkmagenta 8b008b darkolivegreen 556b2f darkorange ff8c00 darkorchid 9932cc darkred 8b0000 darksalmon e9967a darkseagreen 8fbc8f \
+        darkslateblue 483d8b darkslategray 2f4f4f darkturquoise 00ced1 darkviolet 9400d3 deeppink ff1493 deepskyblue 00bfff dimgray 696969 dodgerblue 1e90ff firebrick b22222 forestgreen 228b22 fuchsia ff00ff gold ffd700 goldenrod daa520 \
+        greenyellow adff2f hotpink ff69b4 indianred cd5c5c indigo 4b0082 ivory fffff0 khaki f0e68c lavender e6e6fa lawngreen 7cfc00 lightblue add8e6 lightcoral f08080 lightcyan e0ffff lightgray d3d3d3 lightgrey d3d3d3 lightgreen 90ee90 \
+        lightpink ffb6c1 lightsalmon ffa07a lightseagreen 20b2aa lightskyblue 87cefa lightyellow ffffe0 lime 00ff00 limegreen 32cd32 linen faf0e6 magenta ff00ff maroon 800000 mediumblue 0000cd mediumorchid ba55d3 mediumpurple 9370db \
+        mediumseagreen 3cb371 mediumslateblue 7b68ee mediumspringgreen 00fa9a mediumturquoise 48d1cc mediumvioletred c71585 midnightblue 191970 moccasin ffe4b5 navy 000080 olive 808000 olivedrab 6b8e23 orangered ff4500 orchid da70d6 \
+        palegreen 98fb98 paleturquoise afeeee palevioletred db7093 peachpuff ffdab9 peru cd853f plum dda0dd powderblue b0e0e6 rebeccapurple 663399 rosybrown bc8f8f royalblue 4169e1 saddlebrown 8b4513 salmon fa8072 sandybrown f4a460 \
+        seagreen 2e8b57 sienna a0522d silver c0c0c0 skyblue 87ceeb slateblue 6a5acd slategray 708090 springgreen 00ff7f steelblue 4682b4 tan d2b48c teal 008080 thistle d8bfd8 tomato ff6347 turquoise 40e0d0 violet ee82ee wheat f5deb3 yellowgreen 9acd32";
+    let mut names = NAMES.split_whitespace();
+    while let (Some(name), Some(hex)) = (names.next(), names.next()) {
+        if name == s {
+            return color(&format!("#{hex}"));
+        }
+    }
+    Some(match s.as_str() {
         "red" => Color32::from_rgb(225, 87, 89),
         "blue" => Color32::from_rgb(78, 121, 167),
         "green" => Color32::from_rgb(89, 161, 79),

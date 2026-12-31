@@ -2,9 +2,11 @@
 
 use crate::settings::app_dir;
 use eframe::egui::{self, ColorImage, TextureHandle};
+use image::ImageDecoder;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
+use std::time::SystemTime;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Source {
@@ -13,6 +15,8 @@ pub enum Source {
     /// The picture of a YouTube video, by the video's id. Downloaded once, too.
     Video(String),
     File(PathBuf),
+    /// One on an image board, which looks after how much of them is loaded.
+    Board(PathBuf),
     /// The cover of an item in a media backlog, by its key. Found and downloaded once, too.
     Cover(String),
 }
@@ -30,6 +34,8 @@ pub enum Pic {
 
 struct Loader {
     pics: Mutex<HashMap<Key, Pic>>,
+    /// Dates of the vault's pictures when they were loaded.
+    dates: Mutex<HashMap<PathBuf, Option<SystemTime>>>,
     queue: Mutex<mpsc::Sender<(Key, egui::Context)>>,
 }
 
@@ -50,7 +56,7 @@ fn loader() -> &'static Loader {
                 ctx.request_repaint();
             });
         }
-        Loader { pics: Mutex::default(), queue: Mutex::new(send) }
+        Loader { pics: Mutex::default(), dates: Mutex::default(), queue: Mutex::new(send) }
     })
 }
 
@@ -69,9 +75,26 @@ pub fn get(ctx: &egui::Context, source: Source, max: u32, gray: bool) -> Pic {
     if pics.keys().filter(|k| from_vault(k)).count() >= 60 {
         pics.retain(|k, _| !from_vault(k));
     }
+    if let Source::File(f) = &key.0 {
+        l.dates.lock().unwrap().insert(f.clone(), date(f));
+    }
     pics.insert(key.clone(), Pic::Loading);
     let _ = l.queue.lock().unwrap().send((key, ctx.clone()));
     Pic::Loading
+}
+
+fn date(f: &Path) -> Option<SystemTime> {
+    std::fs::metadata(f).and_then(|m| m.modified()).ok()
+}
+
+/// Load the vault's pictures again that another program changed, and try what couldn't be downloaded once more.
+pub fn refresh() {
+    let l = loader();
+    let dates = l.dates.lock().unwrap().clone();
+    l.pics.lock().unwrap().retain(|k, p| match &k.0 {
+        Source::File(f) => dates.get(f).is_some_and(|d| *d == date(f)),
+        _ => !matches!(p, Pic::Failed),
+    });
 }
 
 /// Look again for covers that weren't found, with another key or vault.
@@ -89,9 +112,42 @@ fn escaped(file: &str) -> String {
     percent(&file.replace(' ', "_"))
 }
 
+fn decoder(bytes: &[u8]) -> Option<impl ImageDecoder + '_> {
+    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()
+}
+
+/// The size of a picture as it is shown (phones save turned ones with a note to turn them back), and its file ending.
+pub fn measure(bytes: &[u8]) -> Option<(egui::Vec2, &'static str)> {
+    use image::metadata::Orientation::*;
+    let mut d = decoder(bytes)?;
+    let (w, h) = d.dimensions();
+    let size = egui::Vec2::new(w as f32, h as f32);
+    let side = matches!(d.orientation().ok()?, Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH);
+    let end = image::guess_format(bytes).ok()?.extensions_str().first()?;
+    (w > 0 && h > 0).then_some((if side { size.yx() } else { size }, *end))
+}
+
+/// The picture, if it is loaded at this size.
+pub fn ready(source: &Source, max: u32) -> Option<TextureHandle> {
+    match loader().pics.lock().unwrap().get(&(source.clone(), max, false)) {
+        Some(Pic::Ready(t)) => Some(t.clone()),
+        _ => None,
+    }
+}
+
+/// Let go of pictures of boards, by file and size.
+pub fn forget_board(which: impl Fn(&Path, u32) -> bool) {
+    loader().pics.lock().unwrap().retain(|k, _| !matches!(&k.0, Source::Board(p) if which(p, k.1)));
+}
+
+/// FNV-1a, for file names: the standard library's hash may change between versions.
+pub fn hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
+}
+
 fn load((source, max, gray): &Key) -> Option<ColorImage> {
     let path = match source {
-        Source::File(p) => p.clone(),
+        Source::File(p) | Source::Board(p) => p.clone(),
         Source::Wiki(file) => {
             let name = escaped(file);
             kept("wiki-images", &format!("https://wiki.warframe.com/images/{name}"), &name, &format!("{name}.{max}{gray}.part"))?
@@ -100,10 +156,14 @@ fn load((source, max, gray): &Key) -> Option<ColorImage> {
         // shortcut: covers stay in memory until the app closes (about 0.4 MB each), let old ones go when lists reach thousands
         Source::Cover(key) => {
             use std::hash::{Hash, Hasher};
-            let mut h = std::hash::DefaultHasher::new();
-            key.hash(&mut h);
             let dir = app_dir()?.join("covers");
-            let path = dir.join(format!("{:016x}.jpg", h.finish()));
+            let path = dir.join(format!("{:016x}.jpg", hash(key.as_bytes())));
+            if !path.exists() {
+                // Older versions named covers with the standard library's hash: those are kept.
+                let mut h = std::hash::DefaultHasher::new();
+                key.hash(&mut h);
+                let _ = std::fs::rename(dir.join(format!("{:016x}.jpg", h.finish())), &path);
+            }
             if !path.exists() {
                 // Kept small: the originals are up to several MB each.
                 let img = image::load_from_memory(&crate::media::cover(key)?).ok()?;
@@ -116,7 +176,11 @@ fn load((source, max, gray): &Key) -> Option<ColorImage> {
         }
     };
     // By content, not by name: a ".png" is sometimes a renamed JPEG.
-    let img = image::load_from_memory(&std::fs::read(path).ok()?).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let mut decoder = decoder(&bytes)?;
+    let turned = decoder.orientation().ok()?;
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    img.apply_orientation(turned);
     let img = if img.width().max(img.height()) > *max { img.resize(*max, *max, image::imageops::FilterType::Triangle) } else { img };
     let mut img = img.to_rgba8();
     if *gray {
@@ -223,6 +287,12 @@ pub fn size(spec: &str) -> Option<(f32, Option<f32>)> {
 mod tests {
     use super::*;
 
+    /// Another hash would leave every kept cover and board picture without its name.
+    #[test]
+    fn file_names_stay_the_same() {
+        assert_eq!((hash(b""), hash(b"a")), (0xcbf29ce484222325, 0xaf63dc4c8601ec8c));
+    }
+
     #[test]
     fn embeds_find_their_files() {
         let files = ["Art/Cover One.PNG", "b.webp", "Art/b.webp"].map(String::from);
@@ -249,6 +319,12 @@ mod tests {
             assert_eq!(load(&(Source::File(p.clone()), 100, false)).unwrap().resolution(), [40, 20], "{name}");
             assert_eq!(load(&(Source::File(p), 20, false)).unwrap().resolution(), [20, 10], "{name}");
         }
+        // A phone's upright photo: saved lying down, with a note (EXIF orientation 6) to turn it.
+        let jpg = std::fs::read(dir.join("a.jpg")).unwrap();
+        let exif = b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        std::fs::write(dir.join("phone.jpg"), [&jpg[..2], exif, &jpg[2..]].concat()).unwrap();
+        assert_eq!(load(&(Source::Board(dir.join("phone.jpg")), 100, false)).unwrap().resolution(), [20, 40]);
+        assert_eq!(measure(&std::fs::read(dir.join("phone.jpg")).unwrap()), Some((egui::Vec2::new(20.0, 40.0), "jpg")));
         assert!(load(&(Source::File(dir.join("none.png")), 20, false)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

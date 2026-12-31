@@ -208,7 +208,8 @@ impl App {
         let end = ui.max_rect().max;
         let (icon, tip) = if self.set.folded { ("chevron-down", "Show the toolbar") } else { ("chevron-up", "Hide the toolbar") };
         if !self.set.folded {
-            self.ribbon(ui);
+            let place = ui.max_rect().with_min_x(self.ribbon_left);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| self.ribbon(ui));
         }
         let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(end - Vec2::new(28.0, FOLDED), end)));
         if icons::button(&mut corner, icon, tip, FOLDED, pal().muted, pal().hover, false).clicked() {
@@ -299,7 +300,7 @@ impl App {
                         b.button(ui, "ul", "list", "ul");
                         b.arrow(ui, "ul", |b, ui| {
                             b.item(ui, "•   Bullet list", "ul");
-                            b.item(ui, "☐   Checklist", "check");
+                            b.item(ui, "☐   To-do list", "check");
                         });
                         b.button(ui, "ol", "list-ordered", "ol");
                         b.arrow(ui, "ol", |b, ui| {
@@ -367,9 +368,12 @@ impl App {
                         });
                     });
                 });
-                group(ui, "View", any(&["app:palette", "app:bionic", "app:readable", "app:theme", "app:toggle-mode"]), |ui| {
+                group(ui, "View", any(&["app:sidebar", "app:palette", "app:bionic", "app:readable", "app:theme", "app:toggle-mode", "app:blur"]), |ui| {
                     ui.add_space(6.0);
                     row(ui, &mut |ui| {
+                        if b.has("app:sidebar") && large(ui, "sidebar", if self.left_open { accent() } else { pal().text }, "Explorer", "Show or hide the file explorer").clicked() {
+                            b.run = Some("app:sidebar".into());
+                        }
                         ui.vertical(|ui| {
                             for (id, icon, name, flag, tip) in [("app:bionic", "book-type", "Bionic reading", F::Bionic, "Bold the start of each word"), ("app:readable", "ruler", "Line length", F::Readable, "Readable line length: keep lines short, or use the whole width")] {
                                 if b.has(id) && wide(ui, icon, name, false, Some(self.set.is(flag)), tip).clicked() {
@@ -388,6 +392,21 @@ impl App {
                         if b.has("app:toggle-mode") && large(ui, "scan-eye", pal().text, if self.editing { "Reading" } else { "Markdown" }, "Switch between the formatted note and its Markdown text").clicked() {
                             b.run = Some("app:toggle-mode".into());
                         }
+                        if b.has("app:blur") && large(ui, "eye-closed", pal().text, "Blur", "Blur the screen until you move the mouse or press a key").clicked() {
+                            b.run = Some("app:blur".into());
+                        }
+                    });
+                });
+                group(ui, "File", any(&["backup"]), |ui| {
+                    ui.add_space(6.0);
+                    row(ui, &mut |ui| {
+                        let r = large(ui, "archive", pal().text, "Backup", "Copy this note or the whole vault to a folder on the desktop");
+                        let menu = |b: &mut Bar, ui: &mut Ui| {
+                            b.item(ui, "This note", "app:backup-note");
+                            b.item(ui, "Whole vault", "app:backup-vault");
+                        };
+                        egui::Popup::menu(&r).show(|ui| menu(&mut b, ui));
+                        b.arrow(ui, "backup", menu);
                     });
                 });
             });
@@ -631,6 +650,29 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Explorer button stays under the mouse: clicking one spot hides the explorer and brings it back.
+    #[test]
+    fn the_explorer_button_stays_put() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        let mut app = App::new(Some(std::path::PathBuf::from("unused.png")));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 860.0)));
+            ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| app.draw(ui)).textures_delta.clear();
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let pos = Pos2::new(1175.0, 110.0);
+        for open in [false, true, false] {
+            frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(&mut app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+            }
+            frame(&mut app, vec![]);
+            assert_eq!(app.left_open, open);
+        }
+    }
 
     #[test]
     fn symbols_and_emoji_are_found() {

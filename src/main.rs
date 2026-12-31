@@ -2,7 +2,11 @@
 //! Celadon: a local Markdown notes app laid out like the person's vault: a drill-down explorer with search,
 //! an editing toolbar, "/" commands, a command palette, graph code blocks and their plugins' features.
 
+mod backup;
 mod blocks;
+mod blur;
+mod boards;
+mod canvas;
 mod chrome;
 mod editor;
 mod files;
@@ -10,6 +14,7 @@ mod graphs;
 mod icons;
 mod ink;
 mod markdown;
+mod marks;
 mod math;
 mod note;
 mod pictures;
@@ -70,6 +75,17 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
 
+    // One app at a time: each saves all settings, so two would undo each other's. (Held until the app ends.)
+    let lock = app_dir().filter(|_| screenshot.is_none()).and_then(|d| {
+        std::fs::create_dir_all(&d).ok()?;
+        std::fs::File::create(d.join("running.lock")).ok()
+    });
+    if lock.as_ref().is_some_and(|l| matches!(l.try_lock(), Err(std::fs::TryLockError::WouldBlock))) {
+        #[cfg(windows)]
+        show_running();
+        return Ok(());
+    }
+
     let mut viewport = egui::ViewportBuilder::default().with_title("Celadon").with_inner_size([1440.0, 860.0]).with_min_inner_size([640.0, 400.0]);
     let mut options = eframe::NativeOptions::default();
     if screenshot.is_some() {
@@ -91,11 +107,30 @@ fn main() -> eframe::Result {
     )
 }
 
+/// Bring the window of the app that is already open to the front.
+#[cfg(windows)]
+fn show_running() {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        // (The class too: a folder window may be called "celadon".)
+        match FindWindowW(w!("Window Class"), w!("Celadon")) {
+            Ok(h) => {
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(h);
+            }
+            Err(_) => _ = MessageBoxW(None, w!("Celadon is already open."), w!("Celadon"), MB_OK),
+        }
+    }
+}
+
 fn fonts(ctx: &egui::Context) {
     // The Windows interface font (regular, bold, italic) when present, like the original; egui's own otherwise.
     let mut defs = egui::FontDefinitions::default();
     let base = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    for (key, file) in [("ui", "segoeui.ttf"), ("bold", "segoeuib.ttf"), ("italic", "segoeuii.ttf")] {
+    for (key, file) in [("ui", "segoeui.ttf"), ("bold", "segoeuib.ttf"), ("italic", "segoeuii.ttf"), ("bold italic", "segoeuiz.ttf")] {
         match std::fs::read(format!("C:/Windows/Fonts/{file}")) {
             Ok(b) => {
                 defs.font_data.insert(key.into(), Arc::new(egui::FontData::from_owned(b)));
@@ -110,6 +145,11 @@ fn fonts(ctx: &egui::Context) {
             }
             Err(_) => {}
         }
+    }
+    // Code is on one line with the text around it, which has letters of 16 where it has 14.
+    if let (Some(ui), Some(code)) = (defs.font_data.get("ui").cloned(), defs.families[&FontFamily::Monospace].first().and_then(|n| defs.font_data.get_mut(n))) {
+        let code = Arc::make_mut(code);
+        code.tweak.y_offset_factor = typeface::middle(&ui) * 16.0 / 14.0 - typeface::middle(code);
     }
     // Twitter's emoji as vectors (see emoji/README.md), before egui's own black and white ones.
     defs.font_data.insert("emoji".into(), Arc::new(typeface::emoji_font()));
@@ -170,6 +210,8 @@ fn bold(size: f32) -> FontId {
 enum Tab {
     Home,
     Note(String),
+    /// An image board, by its folder in the vault.
+    Board(String),
 }
 
 /// Where the explorer is: a folder ("" = vault top) or the bookmarks.
@@ -197,6 +239,8 @@ struct App {
     history: Vec<String>,
     hist_pos: usize,
     left_open: bool,
+    /// Where the ribbon starts: beside the explorer, also while that is hidden, so its buttons stay under the mouse.
+    ribbon_left: f32,
     editing: bool,
     loc: Loc,
     back: Vec<Loc>,
@@ -211,6 +255,8 @@ struct App {
     vault_input: String,
     status: String,
     dirty_since: Option<Instant>,
+    /// When everything was last saved, or saving was last tried.
+    saved_at: Instant,
     palette: Option<(String, usize)>,
     slash: Option<Slash>,
     settings: Option<Page>,
@@ -229,12 +275,15 @@ struct App {
     /// Reading view: the piece being typed in, and the note's earlier texts for Ctrl+Z.
     live: Option<note::Live>,
     serial: u64,
+    /// Counts renames that changed links in the open note: its text box then starts over, without the old undo steps.
+    relinked: u64,
     undo: Vec<String>,
     /// The graph block that was changed last, so one round of edits is one step back.
     block: Option<usize>,
     /// Heights of the reading view's pieces when last drawn, by a hash of what they show.
     heights: HashMap<u64, f32>,
     player: player::Player,
+    blur: blur::Blur,
     /// For the next frame: start typing in the note; show it from its top.
     focus_note: bool,
     /// Give the keyboard back to the text.
@@ -254,6 +303,11 @@ struct App {
     board: Option<ink::Board>,
     ink_reader: Option<ink::Reader>,
     picker: Option<toolbar::Picker>,
+    /// A backup of the vault that is being made: what it says when it is done.
+    backup: Option<std::sync::mpsc::Receiver<String>>,
+    /// The image boards opened so far, by their folder in the vault.
+    boards: HashMap<String, boards::Sheet>,
+    device: String,
     hide_cursor: bool,
     screenshot: Option<PathBuf>,
     frames: u64,
@@ -266,6 +320,8 @@ struct App {
     /// Search results (note, matching line) and the (query, vault revision) they are for: big vaults are too slow to search every frame.
     hits: Vec<(usize, String)>,
     hits_for: Option<(String, u32)>,
+    /// The settings file couldn't be read, so it is left alone.
+    unread: bool,
     /// Position of a "/" whose menu was closed with Escape.
     slash_off: Option<usize>,
     /// Whether the window had the keyboard last frame.
@@ -274,6 +330,12 @@ struct App {
 
 fn last_vault_file() -> Option<PathBuf> {
     app_dir().map(|d| d.join("last-vault.txt"))
+}
+
+/// What to say at the start when notes or boards had to be put in `dir` as the app closed.
+fn rescued(dir: &std::path::Path) -> Option<String> {
+    let n = std::fs::read_dir(dir).ok()?.flatten().count();
+    (n > 0).then(|| format!("Not everything could be saved in your vault when Celadon closed. Files kept: {n}, in {}. Move a board's .json file into its .board folder and a note into your vault. This message stops once that folder is empty.", dir.display()))
 }
 
 /// Throwaway folder for the sample vault a screenshot uses.
@@ -298,7 +360,9 @@ impl App {
         } else {
             last.clone().filter(|p| p.is_dir()).unwrap_or_else(default_vault)
         };
-        let set = if screenshot.is_some() { Settings::default() } else { Settings::load() };
+        let loaded = if screenshot.is_some() { Ok(Settings::default()) } else { Settings::load() };
+        let unread = loaded.as_ref().err().map(|e| format!("Couldn't read your settings ({e}), so nothing you change in them is saved. Start the app again to get them back."));
+        let set = loaded.unwrap_or_default();
         let mut app = Self {
             vault: Vault { root: root.clone(), ..Default::default() },
             current: None,
@@ -307,6 +371,7 @@ impl App {
             history: Vec::new(),
             hist_pos: 0,
             left_open: true,
+            ribbon_left: 0.0,
             editing: set.open_editing,
             set,
             loc: Loc::Folder(String::new()),
@@ -321,6 +386,7 @@ impl App {
             vault_input: root.display().to_string(),
             status: String::new(),
             dirty_since: None,
+            saved_at: Instant::now(),
             palette: None,
             slash: None,
             settings: None,
@@ -333,10 +399,12 @@ impl App {
             ask: None,
             live: None,
             serial: 0,
+            relinked: 0,
             undo: Vec::new(),
             block: None,
             heights: HashMap::new(),
             player: Default::default(),
+            blur: Default::default(),
             focus_note: false,
             type_on: false,
             to_top: false,
@@ -350,6 +418,9 @@ impl App {
             board: None,
             ink_reader: None,
             picker: None,
+            backup: None,
+            boards: HashMap::new(),
+            device: if screenshot.is_some() { boards::random_id() } else { boards::device() },
             hide_cursor: false,
             screenshot,
             frames: 0,
@@ -362,10 +433,17 @@ impl App {
             hits_for: None,
             slash_off: None,
             focused: true,
+            unread: unread.is_some(),
         };
         app.open_vault(root);
+        if let Some(said) = app_dir().filter(|_| app.screenshot.is_none()).and_then(|d| rescued(&d.join("unsaved"))) {
+            app.status = said;
+        }
         if let Some(l) = last.filter(|l| *l != app.vault.root) {
             app.status = format!("Can't find your vault {}, so this is the default one. Start the app again once it is back.", l.display());
+        }
+        if let Some(u) = unread {
+            app.status = u;
         }
         app
     }
@@ -374,13 +452,16 @@ impl App {
         plugins::native(plugin).is_some() && !self.set.disabled.iter().any(|d| d == plugin)
     }
 
-    fn save_settings(&self) {
-        if self.screenshot.is_none() {
-            self.set.save();
+    fn save_settings(&mut self) {
+        if self.screenshot.is_none() && !self.unread {
+            if let Err(e) = self.set.save() {
+                self.status = format!("Couldn't save the settings: {e}");
+            }
         }
     }
 
     fn open_vault(&mut self, root: PathBuf) {
+        self.tend_boards(true);
         self.flush();
         if self.dirty_since.is_some() {
             return; // the message says which note isn't saved; it would be lost with this vault
@@ -412,6 +493,7 @@ impl App {
                     }
                 }
                 self.hits_for = None;
+                self.boards.clear();
                 self.vault = v;
                 self.vault_input = root.display().to_string();
                 self.tabs = vec![Tab::Home];
@@ -437,6 +519,8 @@ impl App {
         let open = |a: &App| a.current.map(|i| a.vault.notes[i].text.clone());
         let before = open(self);
         self.vault.rescan();
+        self.boards.retain(|_, s| s.dirty || s.importing() || s.dir.is_dir());
+        pictures::refresh();
         pictures::open_vault(&self.vault.root, self.vault.files.iter().cloned());
         self.sync_current();
         if open(self) != before {
@@ -456,8 +540,10 @@ impl App {
     }
 
     fn activate(&mut self, k: usize) {
+        self.tend_boards(false);
         self.flush();
         self.active = k;
+        pictures::forget_board(|_, _| true); // they load again in a moment
         self.slash = None;
         self.live = None;
         self.undo.clear();
@@ -473,7 +559,11 @@ impl App {
     fn select(&mut self, i: Option<usize>, new_tab: bool) {
         let Some(i) = i else { return };
         let name = self.vault.notes[i].name.clone();
-        let tab = Tab::Note(name.clone());
+        self.open_tab(Tab::Note(name.clone()), name, new_tab);
+    }
+
+    /// The same for any tab; `name` is what the history calls it.
+    fn open_tab(&mut self, tab: Tab, name: String, new_tab: bool) {
         let k = if let Some(k) = self.tabs.iter().position(|t| *t == tab).filter(|_| self.on("open-tab-settings")) {
             k
         } else if new_tab {
@@ -509,6 +599,9 @@ impl App {
             self.tabs[self.active] = Tab::Note(name);
             let k = self.active;
             self.activate(k);
+        } else if vault::is_board(&name) && self.vault.folders.contains(&name) {
+            self.tabs[self.active] = Tab::Board(name);
+            self.activate(self.active);
         }
     }
 
@@ -539,6 +632,20 @@ impl App {
         self.dirty_since = Some(Instant::now());
     }
 
+    /// Save after a short pause, and every few seconds when there is none: a crash never takes more than that.
+    fn save_in_time(&mut self, ctx: &egui::Context) {
+        let Some(t) = self.dirty_since else {
+            self.saved_at = Instant::now();
+            return;
+        };
+        if t.elapsed() > Duration::from_millis(800) || self.saved_at.elapsed() > Duration::from_secs(5) {
+            self.saved_at = Instant::now();
+            self.flush();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(850));
+        }
+    }
+
     /// Save every changed note. One that can't be written (locked by a sync tool, say) keeps its text and is tried again.
     fn flush(&mut self) {
         if self.dirty_since.take().is_none() {
@@ -552,6 +659,11 @@ impl App {
                 }
             }
         }
+        for s in self.boards.values_mut().filter(|s| s.dirty) {
+            if let Err(e) = s.save() {
+                failed = Some(format!("{COULD_NOT_SAVE} {}, trying again: {e}", s.dir.display()));
+            }
+        }
         if let Some(e) = failed {
             self.status = e;
             self.dirty_since = Some(Instant::now());
@@ -563,20 +675,9 @@ impl App {
     }
 
     fn open_link(&mut self, target: &str, new_tab: bool) {
-        // [text](Note.md) starts at the open note's folder, [[Note]] at the top of the vault.
-        let near = target.strip_suffix(".md").map(|t| {
-            let mut path: Vec<&str> = self.current.map(|i| self.vault.notes[i].folder()).unwrap_or("").split('/').collect();
-            for part in t.split('/').filter(|p| *p != ".") {
-                if part == ".." {
-                    path.pop();
-                } else {
-                    path.push(part);
-                }
-            }
-            path.retain(|p| !p.is_empty());
-            path.join("/")
-        });
-        let i = match near.as_ref().and_then(|n| self.vault.find(n)).or_else(|| self.vault.find(target)) {
+        let folder = self.current.map(|i| self.vault.notes[i].folder()).unwrap_or("");
+        let near = vault::near(folder, target);
+        let i = match self.vault.find_from(folder, target) {
             Some(i) => Some(i),
             // A picture, PDF and so on: never make a note with its name.
             None if pictures::is_file(target) => {
@@ -611,14 +712,19 @@ impl App {
         }
     }
 
-    fn new_note(&mut self) {
-        self.flush();
-        let folder = match self.set.new_in.as_str() {
+    /// Where new notes and boards go.
+    fn new_folder(&self) -> String {
+        match self.set.new_in.as_str() {
             "vault" => String::new(),
             "current" => self.current.map(|i| self.vault.notes[i].folder().to_string()).unwrap_or_default(),
             "folder" => vault::clean_name(&self.set.new_folder).trim_start_matches("Untitled").to_string(),
             _ => self.here(),
-        };
+        }
+    }
+
+    fn new_note(&mut self) {
+        self.flush();
+        let folder = self.new_folder();
         let base = if folder.is_empty() { "Untitled".to_string() } else { format!("{folder}/Untitled") };
         let name = self.vault.unused_name(&base);
         match self.vault.create(&name, "") {
@@ -630,21 +736,34 @@ impl App {
         }
     }
 
+    /// Also for an image board.
     fn trash_note(&mut self, name: &str) {
+        self.tend_boards(true);
         self.flush();
-        let Some(i) = self.vault.notes.iter().position(|n| n.name == name) else { return };
-        let path = self.vault.notes[i].path.display().to_string();
-        match self.vault.trash(i, self.set.delete_forever) {
+        let board = vault::is_board(name) && self.vault.folders.iter().any(|f| f == name);
+        let note = self.vault.notes.iter().position(|n| n.name == name);
+        let unsaved = if board { self.boards.get(name).is_some_and(|s| s.dirty) } else { note.is_some_and(|i| self.vault.notes[i].unsaved) };
+        if unsaved && !self.set.delete_forever {
+            return; // the message says it isn't saved; .trash would get the old text and the new one would be lost
+        }
+        let path = self.vault.file(&files::key(name, board)).display().to_string();
+        let done = match note {
+            _ if board => self.vault.trash_board(name, self.set.delete_forever),
+            Some(i) => self.vault.trash(i, self.set.delete_forever),
+            None => return,
+        };
+        match done {
             Ok(()) => {
+                self.boards.remove(name);
                 self.set.bookmarks.retain(|b| *b != path);
                 self.set.icons.retain(|i| i.0 != path);
                 self.set.order.retain(|o| *o != path);
                 self.set.colors.retain(|c| c.0 != path);
                 self.set.widths.retain(|w| w.0 != path);
-                self.icon_map.remove(&files::key(name, false));
+                self.icon_map.remove(&files::key(name, board));
                 self.save_settings();
                 // The open tab and the place in the history stay where they are when another note goes.
-                let gone = Tab::Note(name.to_string());
+                let gone = if board { Tab::Board(name.into()) } else { Tab::Note(name.into()) };
                 self.active -= self.tabs.iter().take(self.active).filter(|t| **t == gone).count();
                 self.tabs.retain(|t| *t != gone);
                 if self.tabs.is_empty() {
@@ -732,6 +851,7 @@ impl App {
     fn run(&mut self, ctx: &egui::Context, id: &str) {
         match id {
             "app:new-note" => self.new_note(),
+            "app:new-board" => self.new_board(),
             "app:toggle-mode" => {
                 self.editing = !self.editing;
                 self.live = None;
@@ -762,18 +882,23 @@ impl App {
                 self.set.flip(F::Bionic);
                 self.save_settings();
             }
+            "app:blur" => self.blur_screen(ctx),
             "app:reveal" => self.reveal(),
             "app:sidebar" => self.left_open = !self.left_open,
             "app:home" => self.new_tab(),
             "app:settings" => self.settings = Some(Page::General),
-            "app:delete" if self.set.is(F::Confirm) => self.confirm_delete = self.current.map(|i| self.vault.notes[i].name.clone()),
             "app:delete" => {
-                if let Some(i) = self.current {
-                    let name = self.vault.notes[i].name.clone();
-                    self.trash_note(&name);
+                if let Some(name) = self.current.map(|i| self.vault.notes[i].name.clone()).or_else(|| self.board_name()) {
+                    self.act(files::Act::Delete, name, false);
                 }
             }
-            "app:equation" | "app:symbols" | "app:emoji" if self.current.is_none() => self.status = "Open a note first".into(),
+            "app:equation" | "app:symbols" | "app:emoji" | "app:backup-note" if self.current.is_none() => self.status = "Open a note first".into(),
+            "app:backup-note" => {
+                if let Some(i) = self.current {
+                    self.backup_note(i);
+                }
+            }
+            "app:backup-vault" => self.backup_vault(ctx),
             "app:equation" => self.board = Some(self.board.take().unwrap_or_default()),
             "app:symbols" | "app:emoji" => {
                 self.picker.get_or_insert_default().show(id == "app:emoji");
@@ -953,7 +1078,7 @@ impl App {
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(name) = self.confirm_delete.clone() else { return };
         let p = pal();
-        let title = chrome::file_name(&name);
+        let title = chrome::title(&name);
         let mut done = false;
         let modal = egui::Modal::new(egui::Id::unique("confirm-delete")).show(ctx, |ui| {
             ui.set_width(380.0);
@@ -1054,11 +1179,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
-        if self.dirty_since.is_some_and(|t| t.elapsed() > Duration::from_millis(800)) {
-            self.flush();
-        } else if self.dirty_since.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(850));
-        }
+        self.save_in_time(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1072,6 +1193,11 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.tend_boards(true);
+        self.flush();
+        if let Some(b) = self.backup.take() {
+            let _ = b.recv(); // closing now would leave half a copy
+        }
         // A lock usually lasts moments; after two seconds the text goes to a file of its own.
         for _ in 0..10 {
             self.flush();
@@ -1083,6 +1209,11 @@ impl eframe::App for App {
         for i in (0..self.vault.notes.len()).filter(|&i| self.vault.notes[i].unsaved) {
             if let Err(e) = self.vault.rescue(i, app_dir().map(|d| d.join("unsaved"))) {
                 eprintln!("{COULD_NOT_SAVE} {}: {e}", self.vault.notes[i].name);
+            }
+        }
+        for s in self.boards.values().filter(|s| s.dirty) {
+            if let Some(Err(e)) = app_dir().map(|d| s.rescue(&d.join("unsaved"))) {
+                eprintln!("{COULD_NOT_SAVE} {}: {e}", s.dir.display());
             }
         }
     }
@@ -1118,7 +1249,7 @@ impl App {
         }
         ctx.options_mut(|o| o.input_options.line_scroll_speed = self.set.scroll);
         let pinch = ctx.input(|i| i.zoom_delta());
-        if pinch != 1.0 && self.set.is(F::QuickFont) {
+        if pinch != 1.0 && self.current.is_some() && self.set.is(F::QuickFont) {
             self.set.font_size = (self.set.font_size * pinch).clamp(10.0, 30.0);
             self.save_settings();
         }
@@ -1129,6 +1260,9 @@ impl App {
             self.rescan();
         }
         self.focused = focused;
+        if self.blurred(ui) {
+            return;
+        }
         self.shortcuts(&ctx);
         self.sync_current();
         if self.hide_cursor {
@@ -1140,6 +1274,7 @@ impl App {
             // The original's sidebar takes about a fifth of the window.
             let width = (ctx.content_rect().width() * 0.19).clamp(280.0, 490.0);
             egui::Panel::left("sidebar").default_size(width).min_size(220.0).frame(bg).show(ui, |ui| self.sidebar(ui));
+            self.ribbon_left = ui.available_rect_before_wrap().left();
         }
         egui::Panel::top("top").exact_size(40.0).frame(panel).show(ui, |ui| self.top_row(ui));
         if self.set.is(F::TabTitle) {
@@ -1148,11 +1283,17 @@ impl App {
         if self.current.is_some() && self.on("editing-toolbar") && self.set.is(F::Toolbar) {
             egui::Panel::top("toolbar").exact_size(if self.set.folded { toolbar::FOLDED } else { toolbar::HEIGHT }).show_separator_line(false).frame(panel).show(ui, |ui| self.toolbar(ui));
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| match self.current {
-            Some(i) => self.note_body(ui, i),
-            None => self.home(ui),
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| match (self.current, self.board_name()) {
+            (Some(i), _) => self.note_body(ui, i),
+            (_, Some(b)) => self.board_body(ui, b),
+            _ => self.home(ui),
         });
+        self.tend_boards(false);
         self.status_bar(&ctx);
+        if let Some(said) = self.backup.as_ref().and_then(|b| b.try_recv().ok()) {
+            self.status = said;
+            self.backup = None;
+        }
         if !self.status.is_empty() && self.screenshot.is_none() {
             let now = ctx.input(|i| i.time);
             if self.toast.0 != self.status {
@@ -1638,6 +1779,35 @@ mod tests {
     }
 
     #[test]
+    fn typing_without_a_pause_is_saved_too() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(Some(PathBuf::from("unused.png")));
+        let i = app.vault.create("Long", "").unwrap();
+        let path = app.vault.notes[i].path.clone();
+        app.save_in_time(&ctx);
+        app.vault.notes[i].text = "typing".into();
+        app.touch(i);
+        app.save_in_time(&ctx);
+        assert!(app.dirty_since.is_some(), "not at every key");
+        app.saved_at -= Duration::from_secs(6);
+        app.touch(i);
+        app.save_in_time(&ctx);
+        assert!(app.dirty_since.is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "typing");
+    }
+
+    #[test]
+    fn rescued_files_are_mentioned() {
+        let dir = shot_dir().join("unsaved");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(rescued(&dir), None);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(rescued(&dir), None);
+        std::fs::write(dir.join("Trip.board.json"), "{}").unwrap();
+        assert!(rescued(&dir).unwrap().contains(&dir.display().to_string()));
+    }
+
+    #[test]
     fn failed_saves_are_retried() {
         let mut app = App::new(Some(PathBuf::from("unused.png")));
         let a = app.vault.create("Locked", "old").unwrap();
@@ -1664,6 +1834,9 @@ mod tests {
         assert_eq!(app.vault.notes[ideas].modified, before);
         let copy = app.vault.rescue(a, None).unwrap();
         assert_eq!(std::fs::read_to_string(copy).unwrap(), "new");
+        // Nor does deleting it.
+        app.trash_note("Locked");
+        assert!(app.vault.find("Locked").is_some() && app.status.starts_with(COULD_NOT_SAVE), "{}", app.status);
         lock(false);
         app.flush();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");

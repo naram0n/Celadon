@@ -1,6 +1,9 @@
 //! Commands: the list the command palette and "/" menu show, and the text edits behind the Editing Toolbar
 //! buttons (bold, headings, lists, text tools...). Edits work on character positions of the selection.
 
+use crate::marks::{self, Mark, What};
+use std::ops::Range;
+
 pub struct Cmd {
     pub id: &'static str,
     pub name: &'static str,
@@ -14,6 +17,7 @@ const fn c(id: &'static str, name: &'static str, icon: &'static str) -> Cmd {
 /// Every command, in the order the palette lists them. "app:" ones are run by the app, the rest edit the text.
 pub const COMMANDS: &[Cmd] = &[
     c("app:new-note", "Create new note", "square-pen"),
+    c("app:new-board", "Create new image board", "image-plus"),
     c("app:toggle-mode", "Toggle reading view", "book-open"),
     c("app:palette", "Command palette: Open command palette", "terminal"),
     c("app:bookmark", "Bookmarks: Bookmark or unbookmark current file", "bookmark"),
@@ -22,10 +26,13 @@ pub const COMMANDS: &[Cmd] = &[
     c("app:readable", "Toggle readable line length", "ruler"),
     c("app:theme", "Toggle light and dark mode", "sun"),
     c("app:bionic", "Toggle bionic reading", "eye-off"),
+    c("app:blur", "Blur the screen", "eye-closed"),
     c("app:sidebar", "Toggle left sidebar", "sidebar"),
     c("app:reveal", "Reveal active file in navigation", "crosshair"),
     c("app:home", "Open new Home tab", "house"),
     c("app:settings", "Open settings", "settings"),
+    c("app:backup-note", "Back up this note to the desktop", "archive"),
+    c("app:backup-vault", "Back up the whole vault to the desktop", "archive"),
     c("app:delete", "Delete current file", "x"),
     c("app:close", "Close current tab", "x"),
     c("app:equation", "Draw an equation", "pi"),
@@ -70,7 +77,7 @@ pub const COMMANDS: &[Cmd] = &[
     c("hr", "Editing Toolbar: Horizontal divider", "minus"),
     c("math", "Editing Toolbar: Toggle inline math", "sigma"),
     c("mathblock", "Editing Toolbar: Toggle MathBlock", "sigma"),
-    c("check", "Editing Toolbar: Checklist", "square-check"),
+    c("check", "Editing Toolbar: To-do list", "square-check"),
     c("ol", "Editing Toolbar: Numbered list", "list-ordered"),
     c("ul", "Editing Toolbar: Bullet list", "list"),
     c("ol-paren", "Editing Toolbar: Numbered list 1) 2) 3)", "list-ordered"),
@@ -139,11 +146,14 @@ pub const TOOLBAR: &[(&str, &str)] = &[
     ("special", "Specialty graphs"),
     ("table", "Table"),
     ("attach", "Link to a note"),
+    ("app:sidebar", "File explorer"),
     ("app:palette", "Command palette"),
     ("app:bionic", "Bionic reading"),
     ("app:readable", "Readable line length"),
     ("app:theme", "Light and dark mode"),
     ("app:toggle-mode", "Toggle reading view"),
+    ("app:blur", "Blur the screen"),
+    ("backup", "Quick backup"),
 ];
 
 /// Colors from the person's toolbar settings (cMenuFontColor, cMenuBackgroundColor).
@@ -161,8 +171,6 @@ fn wrap_of(id: &str) -> Option<(&'static str, &'static str)> {
         _ => return None,
     })
 }
-
-const MARKS: [&str; 4] = ["**", "~~", "==", "*"];
 
 /// Formatting that goes around words: (opening mark, closing mark, how opening marks of this kind start). "size:18" and the
 /// like carry a value; without one they take that kind of formatting away (no opening mark).
@@ -203,169 +211,316 @@ fn chars(s: &str) -> usize {
     s.chars().count()
 }
 
-/// The closing mark of an opening one.
-fn close_of(open: &str) -> Option<String> {
-    if MARKS.contains(&open) {
-        return Some(open.into());
-    }
-    let name = open.strip_prefix('<')?.split([' ', '>']).next()?;
-    ["u", "font", "span", "sub", "sup", "b", "i", "mark"].contains(&name).then(|| format!("</{name}>"))
-}
+type Marks<'a> = Vec<Mark<'a>>;
 
-/// The tag that ends, or the mark that stands, right before `at`, when its closing mark is right after `end`.
-fn around(text: &str, at: usize, end: usize) -> Option<&str> {
-    let before = &text[..at];
-    let open = match MARKS.iter().find(|m| before.ends_with(**m)) {
-        Some(m) => &before[at - m.len()..],
-        None if before.ends_with('>') => &before[before.rfind('<')?..],
-        None => return None,
-    };
-    text[end..].starts_with(&close_of(open)?).then_some(open)
-}
-
-/// The mark or tag `s` starts with, when all of `s` is inside it.
-fn inside(s: &str) -> Option<&str> {
-    let open = match MARKS.iter().find(|m| s.starts_with(**m)) {
-        Some(m) => &s[..m.len()],
-        None if s.starts_with('<') => &s[..=s.find('>')?],
-        None => return None,
-    };
-    let close = close_of(open)?;
-    let inner = s[open.len()..].strip_suffix(&close)?;
-    (!inner.is_empty() && !inner.contains(&close)).then_some(open)
-}
-
-/// The marks open at byte `at`, outermost first, looking at its line only.
-fn open_at(text: &str, at: usize) -> Vec<&str> {
+/// The marks in the line that byte `at` is in.
+fn line_marks(text: &str, at: usize) -> Marks<'_> {
     let ls = text[..at].rfind('\n').map_or(0, |i| i + 1);
     let le = text[at..].find('\n').map_or(text.len(), |i| at + i);
-    let mut out: Vec<&str> = Vec::new();
-    let mut i = ls + lead(&text[ls..le]).min(at - ls);
-    while i < at {
-        let r = &text[i..le];
-        if let Some(e) = r.find('>').filter(|&e| r.starts_with('<') && i + e < at) {
-            let tag = &r[..=e];
-            if let Some(k) = out.iter().rposition(|o| close_of(o).as_deref() == Some(tag)) {
-                out.remove(k);
-            } else if close_of(tag).is_some() {
-                out.push(tag);
-            }
-            i += e + 1;
-        } else if let Some(m) = MARKS.iter().find(|m| r.starts_with(**m) && i + m.len() <= at) {
-            if let Some(k) = out.iter().rposition(|o| o == m) {
-                out.remove(k);
-            } else if r[m.len()..].contains(m) && !r[m.len()..].starts_with(' ') {
-                out.push(&r[..m.len()]);
-            }
-            i += m.len();
-        } else {
-            i += r.chars().next().map_or(1, char::len_utf8);
-        }
-    }
-    out
+    marks::scan(text, ls + lead(&text[ls..le])..le, false)
 }
 
-/// Length of what a line starts with that isn't its text: indentation, list mark, "## ".
+/// Bold, a font and the like: not a link, and not something that holds no other marks.
+fn is_format(m: &Mark) -> bool {
+    use What::*;
+    matches!(m.what, Bold | Italic | Strike | Highlight | Under | Sub | Sup | Key | Look(_))
+}
+
+/// Has it one look only? (The others come in kinds: a font, a size, a wavy underline.)
+fn is_toggle(m: &Mark) -> bool {
+    matches!(m.what, What::Bold | What::Italic | What::Strike | What::Highlight | What::Sub | What::Sup)
+}
+
+/// Is `m` formatting of the kind whose opening marks start with `family`?
+fn of_family(text: &str, m: &Mark, family: &str) -> bool {
+    match family {
+        "**" => m.what == What::Bold,
+        "*" => m.what == What::Italic,
+        "~~" => m.what == What::Strike,
+        "==" => m.what == What::Highlight,
+        "<u" => m.what == What::Under,
+        "<sub" => m.what == What::Sub,
+        "<sup" => m.what == What::Sup,
+        _ => text[m.open.clone()].starts_with(family),
+    }
+}
+
+fn covers(m: &Mark, s: usize, e: usize) -> bool {
+    m.open.end <= s && e <= m.close.start
+}
+
+/// Length of what a line starts with that isn't its text: indentation, "> ", list mark, "## ".
 fn lead(line: &str) -> usize {
-    let t = line.trim_start();
+    let t = line.trim_start_matches(|c: char| c == '>' || c.is_whitespace());
     let bare = strip_list(t);
     let text = bare.trim_start_matches('#');
     let bare = if text.len() < bare.len() && text.starts_with(' ') { text.trim_start() } else { bare };
     line.len() - bare.len()
 }
 
-/// Is a mark of this family on: `open` is the one found around the text.
-fn of_family(open: &str, close: &str, family: &str) -> bool {
-    close_of(open).as_deref() == Some(close) && open.starts_with(family)
+/// `r` of `text` with changes: where, how many bytes go, what comes instead.
+fn edited(text: &str, r: Range<usize>, mut edits: Vec<(usize, usize, String)>) -> String {
+    edits.sort_by_key(|e| e.0);
+    let (mut out, mut at) = (String::new(), r.start);
+    for (pos, gone, new) in edits {
+        out += &text[at..pos];
+        out += &new;
+        at = pos + gone;
+    }
+    out + &text[at..r.end]
 }
 
-/// Put `pre`…`close` around `a..b` (bytes, on one line), or take it away when `pre` is empty or `off`. Another value of the same
-/// kind right around it is replaced. Returns the text and where the same words are now.
-fn inline(text: &str, a: usize, b: usize, (pre, close, family): (&str, &str, &str), off: bool) -> (String, usize, usize) {
-    let (mut s, mut e) = (a, b);
-    loop {
-        let Some(open) = around(text, s, e) else { break };
-        let (s0, e1) = (s - open.len(), e + close_of(open).unwrap().len());
-        if of_family(open, close, family) {
-            let (new, end) = if off || pre.is_empty() { ("", "") } else { (pre, close) };
-            let shift = |p: usize| p - open.len() + new.len();
-            return (format!("{}{new}{}{end}{}", &text[..s0], &text[s..e], &text[e1..]), shift(a), shift(b));
+/// Take the marks `same` picks off `s..e` (bytes, on one line). Where one goes on before or after these words it ends there and
+/// starts again, with what is inside it. Returns the text and where the words are now.
+fn unwrap(text: &str, s: usize, e: usize, same: &dyn Fn(&str, &Mark) -> bool) -> (String, usize, usize) {
+    let (mut text, mut s, mut e) = (text.to_string(), s, e);
+    // (Each round takes one off, so this ends; the limit is for lines nobody writes.)
+    for _ in 0..100 {
+        let marks = line_marks(&text, s);
+        let Some(k) = marks.iter().rposition(|m| is_format(m) && covers(m, s, e) && same(&text, m)) else { break };
+        let outer = &marks[k];
+        let between: Vec<&Mark> = marks[k + 1..].iter().filter(|m| (is_format(m) || matches!(m.what, What::Link(_))) && covers(m, s, e)).collect();
+        let open = |v: &[&Mark]| v.iter().map(|m| &text[m.open.clone()]).collect::<String>();
+        let close = |v: &[&Mark]| v.iter().rev().map(|m| close_of(&text, m)).collect::<String>();
+        // The marks that start right before the words needn't end first; nor those that end right after them start again.
+        let (mut l, mut left) = (s, between.clone());
+        while let Some(m) = left.pop_if(|m| m.open.end == l) {
+            l = m.open.start;
         }
-        (s, e) = (s0, e1);
-    }
-    let outer = open_at(text, a).into_iter().rev().find(|o| of_family(o, close, family));
-    match outer {
-        // Part of a longer formatted text: that ends before these words and goes on after them, spaces left outside.
-        Some(open) if off || pre.is_empty() => {
-            let before = text[..a].trim_end_matches(' ').len();
-            let after = b + (text[b..].len() - text[b..].trim_start_matches(' ').len());
-            let out = format!("{}{close}{}{}{}{open}{}", &text[..before], &text[before..a], &text[a..b], &text[b..after], &text[after..]);
-            (out, a + close.len(), b + close.len())
+        let (mut r, mut right) = (e, between);
+        while let Some(m) = right.pop_if(|m| m.close.start == r) {
+            r = m.close.end;
         }
-        None if off || pre.is_empty() => (text.into(), a, b),
-        _ => (format!("{}{pre}{}{close}{}", &text[..a], &text[a..b], &text[b..]), a + pre.len(), b + pre.len()),
+        let l0 = text[..l].trim_end_matches(' ').len();
+        let r1 = r + text[r..].len() - text[r..].trim_start_matches(' ').len();
+        let before = if l0 <= outer.open.end { vec![(outer.open.start, outer.open.len(), String::new())] } else { vec![(l0, 0, close(&left) + &close_of(&text, outer)), (l, 0, open(&left))] };
+        let after = if r1 >= outer.close.start { vec![(outer.close.start, outer.close.len(), String::new())] } else { vec![(r, 0, close(&right)), (r1, 0, text[outer.open.clone()].to_string() + &open(&right))] };
+        let head = edited(&text, 0..s, before);
+        let tail = edited(&text, e..text.len(), after);
+        let new = format!("{head}{}{tail}", &text[s..e]);
+        (s, e) = (head.len(), head.len() + e - s);
+        text = new;
     }
+    let inside = drop_marks(&text, s, e, same);
+    (format!("{}{inside}{}", &text[..s], &text[e..]), s, s + inside.len())
 }
 
-/// The parts of `a..b` (bytes) that inline formatting goes around: the words of each line, or the word the cursor is in.
-fn spans(text: &str, a: usize, b: usize) -> Vec<(usize, usize)> {
+/// `s..e` without the marks inside it that `same` picks.
+fn drop_marks(text: &str, s: usize, e: usize, same: &dyn Fn(&str, &Mark) -> bool) -> String {
+    let marks = line_marks(text, s);
+    let gone = marks.iter().filter(|m| s <= m.open.start && m.close.end <= e && same(text, m));
+    edited(text, s..e, gone.flat_map(|m| [m.open.clone(), m.close.clone()]).map(|r| (r.start, r.len(), String::new())).collect())
+}
+
+/// The mark that ends `m`, also when it isn't there yet.
+fn close_of(text: &str, m: &Mark) -> String {
+    if m.close.is_empty() { format!("</{}>", text[m.open.clone()].trim_matches(['<', '>']).split(' ').next().unwrap()) } else { text[m.close.clone()].into() }
+}
+
+/// Put `pre`…`close` around `s..e` (bytes, on one line). Another value of the same kind right around it is replaced.
+fn wrap(text: &str, s: usize, e: usize, (pre, close, family): (&str, &str, &str)) -> (String, usize, usize) {
+    let marks = line_marks(text, s);
+    let inside = drop_marks(text, s, e, &|t, m| of_family(t, m, family));
+    let (mut a, mut b) = (s, e);
+    while let Some(m) = marks.iter().rfind(|m| is_format(m) && m.inner() == (a..b)) {
+        if of_family(text, m, family) {
+            let head = format!("{}{pre}{}", &text[..m.open.start], &text[m.open.end..s]);
+            let at = head.len();
+            return (format!("{head}{inside}{}{close}{}", &text[e..m.close.start], &text[m.close.end..]), at, at + inside.len());
+        }
+        (a, b) = (m.open.start, m.close.end);
+    }
+    let at = s + pre.len();
+    (format!("{}{pre}{inside}{close}{}", &text[..s], &text[e..]), at, at + inside.len())
+}
+
+/// Get `text` ready for a new line at character `at`: formatting ends before it and starts again after it, so no half of a mark
+/// is left on either line. Returns the text, where the new line goes, and how many characters after it typing goes on.
+pub fn split_marks(text: &str, at: usize) -> (String, usize, usize) {
+    let s = byte(text, at);
+    let marks = line_marks(text, s);
+    let mut left: Vec<&Mark> = marks.iter().filter(|m| is_format(m) && !m.close.is_empty() && covers(m, s, s)).collect();
+    let mut right = left.clone();
+    // At the start or end of the formatted words the line breaks outside of it.
+    let (mut l, mut r) = (s, s);
+    while let Some(m) = left.pop_if(|m| m.open.end == l) {
+        l = m.open.start;
+    }
+    if left.is_empty() {
+        return (text.into(), chars(&text[..l]), 0);
+    }
+    while let Some(m) = right.pop_if(|m| m.close.start == r) {
+        r = m.close.end;
+    }
+    if right.is_empty() {
+        return (text.into(), chars(&text[..r]), 0);
+    }
+    let open: String = right.iter().map(|m| &text[m.open.clone()]).collect();
+    let close: String = right.iter().rev().map(|m| &text[m.close.clone()]).collect();
+    let head = format!("{}{close}", text[..r].trim_end_matches(' '));
+    (format!("{head}{open}{}", text[r..].trim_start_matches(' ')), chars(&head), chars(&open))
+}
+
+/// The table `src` with an empty column at its end, or without column `remove`.
+pub fn table_column(src: &str, remove: Option<usize>) -> String {
+    use crate::markdown::{bars, is_table_rule, table_cells};
+    let n = table_cells(src).iter().map(Vec::len).max().unwrap_or(0);
+    let line = |(k, line): (usize, &str)| {
+        let l = line.trim_end();
+        let bars = bars(l);
+        let Some(&first) = bars.first() else { return line.to_string() };
+        let ends = bars[1..].iter().copied().chain(Some(l.len()).filter(|e| bars.last().unwrap() + 1 < *e));
+        let mut from = first + 1;
+        let mut cells: Vec<&str> = ends.map(|e| &l[std::mem::replace(&mut from, e + 1)..e]).collect();
+        match remove {
+            Some(c) if c < cells.len() => _ = cells.remove(c),
+            Some(_) => {}
+            None => cells.resize(n + 1, if is_table_rule(k, l) { " --- " } else { "  " }),
+        }
+        format!("{}|{}|{}", &l[..first], cells.join("|"), &line[l.len()..])
+    };
+    src.split('\n').enumerate().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// The word byte `a` is in, or just `a`.
+fn word_at(text: &str, a: usize) -> (usize, usize) {
     let word = |c: &char| c.is_alphanumeric();
+    let len = |n: usize, c: char| n + c.len_utf8();
+    let (l, r) = (text[..a].chars().rev().take_while(word).fold(0, len), text[a..].chars().take_while(word).fold(0, len));
+    if l > 0 && r > 0 { (a - l, a + r) } else { (a, a) }
+}
+
+/// The parts of `a..b` (bytes) that inline formatting goes around: the words of each line, or the word the cursor is in. No part
+/// has only one end of a mark in it.
+fn spans(text: &str, a: usize, b: usize) -> Vec<(usize, usize)> {
+    // Links, code and the like only as a whole.
+    let whole = |marks: &Marks, mut s: usize, mut e: usize| {
+        for m in marks.iter().filter(|m| !is_format(m)) {
+            let label = matches!(m.what, What::Link(_)) && covers(m, s, e);
+            if !label && m.open.start < e && s < m.close.end {
+                (s, e) = (s.min(m.open.start), e.max(m.close.end));
+            }
+        }
+        (s, e)
+    };
     if a == b {
-        let (before, after) = (&text[..a], &text[a..]);
-        let len = |n: usize, c: char| n + c.len_utf8();
-        let (l, r) = (before.chars().rev().take_while(word).fold(0, len), after.chars().take_while(word).fold(0, len));
-        return vec![if l > 0 && r > 0 { (a - l, a + r) } else { (a, a) }];
+        let marks = line_marks(text, a);
+        let (s, e) = word_at(text, a);
+        // Not between the two stars of a "**".
+        let edge = marks.iter().flat_map(|m| [&m.open, &m.close]).find(|r| r.start < s && s < r.end && s == e);
+        return vec![edge.filter(|_| marks.iter().any(is_format)).map_or(whole(&marks, s, e), |r| (r.end, r.end))];
     }
     let many = text[a..b].contains('\n');
     let mut out = Vec::new();
     let mut at = a;
     for l in text[a..b].split('\n') {
-        let start = at + if many && (at == 0 || text[..at].ends_with('\n')) { lead(l) } else { 0 };
-        let part = &text[start..at + l.len()];
-        at += l.len() + 1;
-        let (s, e) = (start + part.len() - part.trim_start().len(), start + part.trim_end().len());
+        let ls = text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let line = text[ls..].split('\n').next().unwrap();
+        let (s, e) = (at.max(ls + lead(line)), at + l.len());
+        at = e + 1;
         // Tables and code would break.
-        if s < e && !(many && (part.starts_with('|') || part.starts_with("```"))) {
-            let (mut s, mut e) = (s, e);
-            while let Some(open) = inside(&text[s..e]) {
-                (s, e) = (s + open.len(), e - close_of(open).unwrap().len());
-            }
-            out.push((s, e));
+        if s < e && !(many && (line.trim_start().starts_with('|') || line.trim_start().starts_with("```"))) {
+            let marks = line_marks(text, s);
+            let (s, e) = whole(&marks, s, e);
+            cut(text, &marks, s, e, &mut out);
         }
     }
     out
 }
 
-/// Inline formatting `id` on every part of the selection (bytes). `off`: only take it away.
-fn format(id: &str, text: &str, a: usize, b: usize, off: bool) -> Option<(String, usize, usize)> {
-    let (pre, close, family) = inline_of(id)?;
-    let mut parts = spans(text, a, b);
-    let caret = (a == b).then(|| a - parts[0].0);
-    if parts.is_empty() {
-        return Some((text.into(), a, b));
+/// Split `s..e` where only one end of a mark is in it, and leave out the spaces and marks around the parts.
+fn cut(text: &str, marks: &Marks, s: usize, e: usize, out: &mut Vec<(usize, usize)>) {
+    let (mut s, mut e) = (s, e);
+    loop {
+        let was = (s, e);
+        s += text[s..e].len() - text[s..e].trim_start().len();
+        e = s + text[s..e].trim_end().len();
+        for m in marks.iter().filter(|m| is_format(m)) {
+            if s >= e {
+                return;
+            }
+            let (o, c) = (&m.open, &m.close);
+            if (s, e) == (o.start, c.end) && !m.inner().is_empty() {
+                (s, e) = (o.end, c.start);
+                continue;
+            }
+            // An end in the middle of a mark, or with only the mark on its side.
+            if o.start < s && s < o.end {
+                s = o.end;
+            } else if c.start <= s && s < c.end {
+                s = c.end;
+            }
+            if o.start < e && e <= o.end {
+                e = o.start;
+            } else if c.start < e && e < c.end {
+                e = c.start;
+            }
+        }
+        if s >= e {
+            return;
+        }
+        if (s, e) == was {
+            break;
+        }
     }
-    let on = |p: &(usize, usize)| {
-        let mut opens = open_at(text, p.0).into_iter().rev();
-        opens.find(|o| of_family(o, close, family)).is_some_and(|o| o == pre)
-    };
-    // As in Word: all of it has the format, so it goes; else what lacks it gets it.
-    let off = off || parts.iter().all(on);
-    if !off {
-        parts.retain(|p| !on(p));
+    for m in marks.iter().filter(|m| is_format(m)) {
+        let split = if m.open.end <= s && s < m.close.start && e > m.close.start {
+            (m.close.start, m.close.end)
+        } else if s <= m.open.start && m.open.end <= e && e < m.close.end {
+            (m.open.start, m.open.end)
+        } else {
+            continue;
+        };
+        cut(text, marks, s, split.0, out);
+        cut(text, marks, split.1, e, out);
+        return;
+    }
+    out.push((s, e));
+}
+
+/// Do `to` to every part of the selection (bytes).
+fn each(text: &str, a: usize, b: usize, parts: &[(usize, usize)], to: impl Fn(&str, usize, usize) -> (String, usize, usize)) -> (String, usize, usize) {
+    if parts.is_empty() {
+        return (text.into(), a, b);
     }
     let mut out = text.to_string();
     let (mut start, mut end) = (0, 0);
     for (k, &(s, e)) in parts.iter().enumerate().rev() {
         let len = out.len();
-        let (t, s, e) = inline(&out, s, e, (&pre, close, family), off);
+        let (t, s, e) = to(&out, s, e);
         end = if k + 1 == parts.len() { e } else { (end + t.len()) - len };
         start = s;
         out = t;
     }
-    Some(match caret {
-        Some(c) => (out, start + c, start + c),
-        None => (out, start, end),
-    })
+    if a == b {
+        let c = (start + a.saturating_sub(parts[0].0)).min(end);
+        return (out, c, c);
+    }
+    (out, start, end)
+}
+
+/// Inline formatting `id` on every part of the selection (bytes). `off`: only take it away.
+fn format(id: &str, text: &str, a: usize, b: usize, off: bool) -> Option<(String, usize, usize)> {
+    let (pre, close, family) = inline_of(id)?;
+    let same = |t: &str, m: &Mark| of_family(t, m, family);
+    // Nothing was typed between the marks a button just made.
+    let bold = pre == "*" && text[..a].ends_with("**") && !text[..a].ends_with("***");
+    if a == b && !pre.is_empty() && !bold && text[..a].ends_with(&pre) && text[a..].starts_with(close) {
+        let s = a - pre.len();
+        return Some((format!("{}{}", &text[..s], &text[a + close.len()..]), s, s));
+    }
+    let mut parts = spans(text, a, b);
+    let on = |&(s, e): &(usize, usize)| {
+        let marks = line_marks(text, s);
+        let has = |m: &Mark| text[m.open.clone()] == pre || is_toggle(m);
+        marks.iter().rfind(|m| covers(m, s, e) && same(text, m)).is_some_and(has) && marks.iter().filter(|m| s <= m.open.start && m.close.end <= e && same(text, m)).all(has)
+    };
+    // As in Word: all of it has the format, so it goes; else what lacks it gets it.
+    let off = off || pre.is_empty() || parts.iter().all(on);
+    if !off {
+        parts.retain(|p| !on(p));
+    }
+    Some(each(text, a, b, &parts, |t, s, e| if off { unwrap(t, s, e, &same) } else { wrap(t, s, e, (&pre, close, family)) }))
 }
 
 /// Take a line's alignment and direction off it: (align, right-to-left, text).
@@ -390,17 +545,18 @@ pub struct Look {
 
 pub fn look(text: &str, a: usize, b: usize) -> Look {
     let (ba, bb) = (byte(text, a.min(b)), byte(text, a.max(b)));
-    let at = spans(text, ba, bb).first().map_or(ba, |s| s.0);
+    let (s, e) = spans(text, ba, bb).first().copied().unwrap_or((ba, ba));
     let mut out = Look::default();
-    for o in open_at(text, at) {
+    for m in line_marks(text, s).iter().filter(|m| covers(m, s, e)) {
+        let o = &text[m.open.clone()];
         let value = |family: &str| o.strip_prefix(family).map(|v| v.trim_end_matches("\">").to_string());
-        match o {
-            "**" => out.on.push("bold"),
-            "*" => out.on.push("italic"),
-            "~~" => out.on.push("strike"),
-            "<sub>" => out.on.push("sub"),
-            "<sup>" => out.on.push("sup"),
-            o if o.starts_with("<u") => out.on.push("underline"),
+        match m.what {
+            What::Bold => out.on.push("bold"),
+            What::Italic => out.on.push("italic"),
+            What::Strike => out.on.push("strike"),
+            What::Sub => out.on.push("sub"),
+            What::Sup => out.on.push("sup"),
+            What::Under => out.on.push("underline"),
             _ => {}
         }
         out.font = value("<span style=\"font-family:").unwrap_or(out.font);
@@ -565,20 +721,17 @@ pub fn apply(id: &str, text: &str, a: usize, b: usize) -> Option<(String, usize,
         return Some((t, x, y));
     }
     if let Some(mode) = id.strip_prefix("case:") {
-        let (s, e) = if ba == bb { spans(text, ba, bb)[0] } else { (ba, bb) };
+        let (s, e) = if ba == bb { word_at(text, ba) } else { (ba, bb) };
         let new = change_case(mode, &text[s..e]);
         let (from, to) = (chars(&text[..s]), chars(&text[..s]) + chars(&new));
         let out = format!("{}{new}{}", &text[..s], &text[e..]);
         return Some(if a == b { (out, a, a) } else { (out, from, to) });
     }
     if id == "clear" && ba != bb {
-        let (mut s, mut e) = (ba, bb);
-        while let Some(open) = around(text, s, e) {
-            (s, e) = (s - open.len(), e + close_of(open).unwrap().len());
-        }
-        let new = strip_format(&text[s..e], false);
-        let from = chars(&text[..s]);
-        return Some((format!("{}{new}{}", &text[..s], &text[e..]), from, from + chars(&new)));
+        let (t, s, e) = each(text, ba, bb, &spans(text, ba, bb), |t, s, e| unwrap(t, s, e, &|_, m| is_format(m) || m.what == What::Code));
+        let new = strip_format(&t[s..e], false);
+        let from = chars(&t[..s]);
+        return Some((format!("{}{new}{}", &t[..s], &t[e..]), from, from + chars(&new)));
     }
     if let Some((pre, post)) = wrap_of(id) {
         let pc = chars(pre);
@@ -702,10 +855,8 @@ fn toggle_prefix(lines: &[&str], mark: impl Fn(usize) -> String) -> String {
 }
 
 fn strip_list(t: &str) -> &str {
-    for p in ["- [ ] ", "- [x] ", "- [X] ", "- ", "* ", "+ "] {
-        if let Some(r) = t.strip_prefix(p) {
-            return r;
-        }
+    if let Some(r) = t.strip_prefix(['-', '*', '+']).and_then(|r| r.strip_prefix(' ')) {
+        return ["[ ] ", "[x] ", "[X] "].iter().find_map(|b| r.strip_prefix(b)).unwrap_or(r);
     }
     let digits = t.bytes().take_while(u8::is_ascii_digit).count();
     let r = &t[digits..];
@@ -714,26 +865,12 @@ fn strip_list(t: &str) -> &str {
 
 /// Remove inline formatting marks (and with `plain`, links and headings too).
 pub fn strip_format(s: &str, plain: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find('<') {
-        out.push_str(&rest[..i]);
-        match rest[i..].find('>') {
-            Some(j) if rest[i + 1..i + j].chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '/') => rest = &rest[i + j + 1..],
-            _ => {
-                out.push('<');
-                rest = &rest[i + 1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    let mut out = out.replace("**", "").replace("~~", "").replace("==", "").replace('`', "");
-    out = out.replace('*', "");
-    if plain {
-        out = out.replace("![[", "").replace("[[", "").replace("]]", "");
-        out = out.lines().map(|l| l.trim_start_matches('#').trim_start()).collect::<Vec<_>>().join("\n");
-    }
-    out
+    let line = |l: &str| {
+        let gone = |_: &str, m: &Mark| is_format(m) || matches!(m.what, What::Code | What::Stray) || plain && matches!(m.what, What::Wiki(_) | What::Embed(_) | What::Link(_));
+        let l = drop_marks(l, 0, l.len(), &gone);
+        if plain { l.trim_start_matches('#').trim_start().to_string() } else { l }
+    };
+    s.split('\n').map(line).collect::<Vec<_>>().join("\n")
 }
 
 fn list_to_table(lines: &[&str]) -> String {
@@ -744,7 +881,7 @@ fn list_to_table(lines: &[&str]) -> String {
             continue;
         }
         let nested = l.starts_with('\t') || l.starts_with("  ");
-        let cell = strip_list(l.trim()).to_string();
+        let cell = crate::markdown::cell_source(strip_list(l.trim()));
         match rows.last_mut() {
             Some(r) if nested => r.push(cell),
             _ => rows.push(vec![cell]),
@@ -764,12 +901,9 @@ fn list_to_table(lines: &[&str]) -> String {
 
 fn table_to_list(lines: &[&str]) -> String {
     let mut out = Vec::new();
-    for l in lines {
-        let t = l.trim();
-        if !t.starts_with('|') || t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) {
-            continue;
-        }
-        let cells: Vec<&str> = t.trim_matches('|').split('|').map(str::trim).collect();
+    let table = lines.iter().map(|l| l.trim()).filter(|l| l.starts_with('|')).collect::<Vec<_>>().join("\n");
+    for row in crate::markdown::table_cells(&table) {
+        let cells: Vec<String> = row.into_iter().map(|c| table[c].replace("\\|", "|")).collect();
         if let Some((first, rest)) = cells.split_first() {
             out.push(format!("- {first}"));
             for c in rest.iter().filter(|c| !c.is_empty()) {
@@ -895,6 +1029,22 @@ mod tests {
         assert_eq!(run("sup", "<sub>|2|</sub>"), "<sup>|2|</sup>");
         assert_eq!(run("text:Ω", "a|b|c"), "aΩ|c");
         assert_eq!(run("clear", "a **<u>|b|</u>** *c*"), "a |b| *c*");
+        // The whole selection gets it, or loses it, also when only a part has it or it crosses other marks.
+        assert_eq!(run("bold", "|**a** b|"), "**|a b|**".replace("a b", "a b"));
+        assert_eq!(run("bold", "a |b **c** d| e"), "a **|b c d|** e");
+        assert_eq!(run("bold", "*a |b* c| d"), "*a **|b*** **c|** d");
+        assert_eq!(run("bold", "**a *b |c| d* e**"), "**a *b*** *|c|* ***d* e**");
+        assert_eq!(run("italic", "**one |two|**"), "**one *|two|***");
+        assert_eq!(run("bold", "|# Title|"), "# **|Title|**");
+        assert_eq!(run("bold", "|> - a|"), "> - **|a|**");
+        assert_eq!(run("bold", "see https://a.b/x|y ok"), "see **https://a.b/x|y** ok");
+        assert_eq!(run("bold", "[[No|te]] x"), "**[[No|te]]** x");
+        assert_eq!(run("bold", "a |b"), "a **|**b");
+        assert_eq!(run("bold", "a **|**b"), "a |b");
+        assert_eq!(run("bold", "**a|**"), "**a**|");
+        assert_eq!(run("clear", "**a *b |c| d***"), "**a *b*** |c| ***d***");
+        assert_eq!(run("clear", "|<b>x</b> [**l**](u)|"), "|x [l](u)|");
+        assert_eq!(run("size:20", "|a <span style=\"font-size:9px\">b</span>|"), "<span style=\"font-size:20px\">|a b|</span>");
         assert_eq!(run("center", "a|b"), "<center>a|b</center>");
         assert_eq!(run("rtl", "<center>a|b</center>"), "<p align=\"center\" dir=\"rtl\">a|b</p>");
         assert_eq!(run("left", "<p align=\"right\" dir=\"rtl\">a|b</p>"), "<p dir=\"rtl\">a|b</p>");
@@ -923,5 +1073,26 @@ mod tests {
         assert_eq!(apply("list-table", "- A\n\t- 1\n- B\n\t- 2", 0, 16).unwrap().0, "| A | 1 |\n| --- | --- |\n| B | 2 |");
         assert_eq!(apply("table-list", "| A | 1 |\n| --- | --- |", 0, 20).unwrap().0, "- A\n\t- 1");
         assert_eq!(strip_format("<u>**hi**</u> ==x==", false), "hi x");
+        assert_eq!(strip_format("***a** b* `c` 2 * 3 == 6\n* item", false), "a b c 2 * 3 == 6\n* item");
+        // Enter inside formatted words leaves whole marks on both lines.
+        let enter = |t: &str| {
+            let (t, a, more) = split_marks(&t.replace('^', ""), t.chars().position(|c| c == '^').unwrap());
+            let t: Vec<char> = t.chars().collect();
+            let part = |r: &[char]| r.iter().collect::<String>();
+            format!("{}⏎{}^{}", part(&t[..a]), part(&t[a..a + more]), part(&t[a + more..]))
+        };
+        assert_eq!(enter("<u>one^</u>"), "<u>one</u>⏎^");
+        assert_eq!(enter("**^one**"), "⏎^**one**");
+        assert_eq!(enter("**a *one^ two* b**"), "**a *one***⏎***^two* b**");
+        assert_eq!(enter("pl^ain"), "pl⏎^ain");
+        // Columns, also with short rows and a missing "|".
+        let t = "| a | b |\n| --- | :-: |\n| x \\| y |\r\n| 1 | 2";
+        let more = table_column(t, None);
+        assert_eq!(more, "| a | b |  |\n| --- | :-: | --- |\n| x \\| y |  |  |\r\n| 1 | 2|  |");
+        assert_eq!(table_column(&more, Some(0)), "| b |  |\n| :-: | --- |\n|  |  |\r\n| 2|  |");
+        // A "|" in a cell stays in its cell, both ways.
+        let table = "| a \\| b | c |\n| --- | --- |";
+        assert_eq!(apply("table-list", table, 0, chars(table)).unwrap().0, "- a | b\n\t- c");
+        assert_eq!(apply("list-table", "- a | b\n\t- c", 0, 11).unwrap().0, table);
     }
 }

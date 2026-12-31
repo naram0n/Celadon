@@ -101,7 +101,7 @@ impl App {
                 if !b.error.is_empty() {
                     ui.label(RichText::new(&b.error).color(Color32::from_rgb(230, 100, 100)));
                 } else if !b.latex.is_empty() {
-                    egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| ui.vertical_centered(|ui| math::show(ui, &b.latex, 22.0, b.own_line)));
+                    egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| ui.vertical_centered(|ui| math::show(ui, &b.latex, 22.0, b.own_line, pal().text)));
                 }
             });
             ui.horizontal(|ui| {

@@ -213,8 +213,23 @@ impl Settings {
         self.flags[f as usize] ^= true;
     }
 
-    pub fn load() -> Self {
-        app_dir().and_then(|d| std::fs::read_to_string(d.join("settings.txt")).ok()).map(|t| Self::parse(&t)).unwrap_or_default()
+    /// Only a missing file means default settings: saving those over a file that can't be read right now would lose it.
+    pub fn load() -> std::io::Result<Self> {
+        app_dir().map_or(Ok(Self::default()), |d| Self::read(&d.join("settings.txt")))
+    }
+
+    fn read(file: &std::path::Path) -> std::io::Result<Self> {
+        let mut tries = 0;
+        loop {
+            match std::fs::read(file) {
+                Ok(b) => return Ok(Self::parse(&String::from_utf8_lossy(&b))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+                Err(e) if tries == 10 => return Err(e),
+                // A backup or virus scanner is done with it in a moment.
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+            tries += 1;
+        }
     }
 
     fn parse(text: &str) -> Self {
@@ -301,10 +316,10 @@ impl Settings {
         pairs.into_iter().chain(FLAGS.iter().zip(self.flags).map(|(f, on)| (f.1, b(on)))).map(|(k, v)| format!("{k}={v}\n")).collect()
     }
 
-    pub fn save(&self) {
-        let Some(dir) = app_dir() else { return };
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = crate::vault::write_safe(&dir.join("settings.txt"), &self.to_text());
+    pub fn save(&self) -> std::io::Result<()> {
+        let Some(dir) = app_dir() else { return Ok(()) };
+        std::fs::create_dir_all(&dir)?;
+        crate::vault::write_safe(&dir.join("settings.txt"), &self.to_text())
     }
 
     /// Rows for on/off settings.
@@ -500,8 +515,8 @@ impl App {
             self.hits_for = None; // excluded folders may have changed
             self.save_settings();
         }
-        if self.set.media_keys != before.media_keys {
-            crate::media::open_vault(&self.vault.root, &self.set.media_keys);
+        if let Some(v) = vault.take_if(|v| !v.is_dir()) {
+            self.status = format!("There is no folder {}", v.display());
         }
         if let Some(v) = vault {
             self.open_vault(v.clone());
@@ -676,7 +691,10 @@ impl App {
                 let from = "Leave empty to use the key saved in the vault by the original plugin.";
                 for (k, name, about) in [(0, "TMDB key", "For movie and TV covers. Free: themoviedb.org, Settings, API, \"API Key (v3 auth)\"."), (1, "SteamGridDB key", "For game covers. Free: steamgriddb.com, Preferences, API.")] {
                     row(ui, name, &format!("{about} {from}"), |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut s.media_keys[k]).password(true).background_color(p.panel).desired_width(240.0));
+                        // Used once it is typed in full.
+                        if ui.add(egui::TextEdit::singleline(&mut s.media_keys[k]).password(true).background_color(p.panel).desired_width(240.0)).lost_focus() {
+                            crate::media::open_vault(&self.vault.root, &s.media_keys);
+                        }
                     });
                 }
                 row(ui, "Covers", "Titles are sent to TMDB, SteamGridDB or Open Library (books, no key needed) to find covers, which are then kept on this computer.", |_| {});
@@ -758,6 +776,12 @@ mod tests {
         let old = Settings::parse("light=1\nreadable=0\nbionic=0\nwidth=67\nwidths=Some Note~67\nhide.tips=1\n");
         assert_eq!((old.scheme.as_str(), old.is(F::Readable), old.is(F::Bionic), old.is(F::Title), old.width), ("light", false, false, true, 67.0));
         assert_eq!(old.hotkeys, Settings::default().hotkeys);
+        // No file means defaults. One that can't be read is an error, so defaults are never saved over it.
+        let file = std::env::temp_dir().join(format!("celadon-settings-{}", std::process::id()));
+        assert_eq!(Settings::read(&file).unwrap(), Settings::default());
+        std::fs::create_dir(&file).unwrap();
+        assert!(Settings::read(&file).is_err());
+        std::fs::remove_dir(&file).unwrap();
         assert!(in_folders("Old/Drafts/x", "Archive, old/drafts/"));
         assert!(!in_folders("Older/x", "Old") && !in_folders("x", ""));
     }

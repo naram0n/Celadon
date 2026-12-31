@@ -1,5 +1,6 @@
 //! What the explorer's right-click menu does to notes and folders: icon, rename, move, show on disk, delete.
 
+use crate::vault::moved;
 use crate::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -29,11 +30,6 @@ pub struct Ask {
 /// Path in the vault. Unlike a bare name it tells a folder from the note beside it with the same name.
 pub fn key(name: &str, folder: bool) -> String {
     if folder { name.into() } else { format!("{name}.md") }
-}
-
-/// Where `path` is once folder or note `old` is called `new` (None: it isn't in there).
-fn moved(path: &str, old: &str, new: &str) -> Option<String> {
-    path.strip_prefix(old).filter(|rest| rest.is_empty() || rest.starts_with('/')).map(|rest| format!("{new}{rest}"))
 }
 
 impl App {
@@ -67,9 +63,9 @@ impl App {
     }
 
     /// The menu's entries for a note or folder. Returns the one picked.
-    pub fn item_menu(&self, ui: &mut egui::Ui, folder: bool) -> Option<Act> {
+    pub fn item_menu(&self, ui: &mut egui::Ui, folder: bool, board: bool) -> Option<Act> {
         let red = Color32::from_rgb(230, 100, 100);
-        let all = [(Act::Rename, "Rename…", true), (Act::Icon, "Change icon…", self.on("custom-sidebar-icons")), (Act::Color, "Change text color…", true), (Act::Move, "Move to folder…", !folder), (Act::Reveal, "Show in system explorer", true), (Act::Delete, "Delete", !folder)];
+        let all = [(Act::Rename, "Rename…", true), (Act::Icon, "Change icon…", self.on("custom-sidebar-icons")), (Act::Color, "Change text color…", true), (Act::Move, "Move to folder…", !folder || board), (Act::Reveal, "Show in system explorer", true), (Act::Delete, "Delete", !folder || board)];
         let mut picked = None;
         for (act, label, _) in all.into_iter().filter(|a| a.2) {
             let label = RichText::new(label);
@@ -90,7 +86,7 @@ impl App {
             Act::Delete if self.set.is(F::Confirm) => self.confirm_delete = Some(name),
             Act::Delete => self.trash_note(&name),
             _ => {
-                let text = if act == Act::Rename { chrome::file_name(&name).to_string() } else { String::new() };
+                let text = if act == Act::Rename { chrome::title(&name).to_string() } else { String::new() };
                 let path = self.vault.file(&key(&name, folder)).display().to_string();
                 let color = match act {
                     Act::Color => self.set.colors.iter().find(|c| c.0 == path).map(|c| c.1.clone()),
@@ -124,7 +120,7 @@ impl App {
                 Act::Color => ("Text color of", ""),
                 _ => ("Icon for", "Search icons..."),
             };
-            ui.add(egui::Label::new(RichText::new(format!("{verb} \"{}\"", chrome::file_name(&ask.name))).font(bold(18.0))).truncate());
+            ui.add(egui::Label::new(RichText::new(format!("{verb} \"{}\"", chrome::title(&ask.name))).font(bold(18.0))).truncate());
             ui.add_space(8.0);
             if ask.act == Act::Color {
                 done = self.ask_color(ui, &mut ask);
@@ -172,7 +168,8 @@ impl App {
         }
         if ok && !new.is_empty() {
             let parent = chrome::parent(&ask.name);
-            let new = if parent.is_empty() { new.to_string() } else { format!("{parent}/{new}") };
+            let new = if ask.folder && vault::is_board(&ask.name) { format!("{}{}", new.trim_end_matches(['.', ' ']), vault::BOARD) } else { new.to_string() };
+            let new = if parent.is_empty() { new } else { format!("{parent}/{new}") };
             self.relocate(&ask.name, &new, ask.folder);
             return true;
         }
@@ -182,7 +179,7 @@ impl App {
     fn ask_move(&mut self, ui: &mut egui::Ui, ask: &Ask, enter: bool) -> bool {
         let q = ask.text.trim().to_lowercase();
         let from = chrome::parent(&ask.name);
-        let to: Vec<&str> = [""].into_iter().chain(self.vault.folders.iter().map(String::as_str)).filter(|f| *f != from && f.to_lowercase().contains(&q)).collect();
+        let to: Vec<&str> = [""].into_iter().chain(self.vault.folders.iter().map(String::as_str)).filter(|f| *f != from && !vault::is_board(f) && f.to_lowercase().contains(&q)).collect();
         let mut pick = to.first().copied().filter(|_| enter);
         if to.is_empty() {
             ui.label(RichText::new("No other folder matches.").color(pal().faint));
@@ -200,7 +197,7 @@ impl App {
         let Some(f) = pick else { return false };
         let title = chrome::file_name(&ask.name);
         let new = if f.is_empty() { title.to_string() } else { format!("{f}/{title}") };
-        self.relocate(&ask.name, &new, false);
+        self.relocate(&ask.name, &new, ask.folder);
         true
     }
 
@@ -290,9 +287,15 @@ impl App {
             return;
         }
         let new = vault::clean_name(new);
+        let new = if folder { new.trim_end_matches(['.', ' ']).to_string() } else { new };
         if new == old {
             return;
         }
+        if folder && vault::is_board(&new) != vault::is_board(old) {
+            self.status = format!("Only an image board can have a name that ends in {}", vault::BOARD);
+            return;
+        }
+        self.tend_boards(true);
         self.flush();
         let note = self.vault.notes.iter().position(|n| n.name == old);
         let mut edits = Vec::new();
@@ -343,12 +346,20 @@ impl App {
         }
         self.save_settings();
         for t in self.tabs.iter_mut() {
-            if let Tab::Note(n) = t {
-                *n = note_name(n).unwrap_or(std::mem::take(n));
+            match t {
+                Tab::Note(n) => *n = note_name(n).unwrap_or(std::mem::take(n)),
+                Tab::Board(n) if folder => *n = moved(n, old, &new).unwrap_or(std::mem::take(n)),
+                _ => {}
             }
         }
         for h in self.history.iter_mut() {
-            *h = note_name(h).unwrap_or(std::mem::take(h));
+            let to = if folder && vault::is_board(h) { moved(h, old, &new) } else { note_name(h) };
+            *h = to.unwrap_or(std::mem::take(h));
+        }
+        for (name, mut s) in std::mem::take(&mut self.boards) {
+            let name = moved(&name, old, &new).filter(|_| folder).unwrap_or(name);
+            s.dir = self.vault.file(&name);
+            self.boards.insert(name, s);
         }
         if folder {
             for l in self.back.iter_mut().chain(self.fwd.iter_mut()).chain([&mut self.loc]) {
@@ -366,6 +377,11 @@ impl App {
             let name = note_name(&name).unwrap_or(name);
             let Some(k) = self.vault.notes.iter().position(|n| n.name == name) else { continue };
             self.vault.notes[k].text = text;
+            if self.tabs.get(self.active) == Some(&Tab::Note(name.clone())) {
+                // The steps to undo have the old links.
+                self.undo.clear();
+                self.relinked += 1;
+            }
             if let Err(e) = self.vault.save(k) {
                 self.status = format!("{what}, but couldn't update the links in {name}: {e}");
                 self.touch(k);
@@ -456,6 +472,37 @@ mod tests {
         assert_eq!(app.vault.notes[app.current.unwrap()].name, "Projects/In");
         app.trash_note("Projects/In");
         assert!(app.bookmarks().is_empty() && app.own_icon("Projects/In", false).is_none());
+    }
+
+    /// Ctrl+Z doesn't bring back links to a name that is gone.
+    #[test]
+    fn undo_keeps_renamed_links() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        for editing in [false, true] {
+            let mut app = App::new(Some(PathBuf::from("unused.png")));
+            app.set.flip(F::Relink);
+            app.vault.create("Aim", "x").unwrap();
+            let i = app.vault.create("Src", "[[Aim]]\n\nend").unwrap();
+            app.select(Some(i), false);
+            app.editing = editing;
+            app.focus_note = true;
+            for _ in 0..3 {
+                frame(&ctx, &mut app, vec![]);
+            }
+            frame(&ctx, &mut app, vec![egui::Event::Text("ing".into())]);
+            assert!(app.vault.notes[app.current.unwrap()].text.ends_with("ending"));
+            app.relocate("Aim", "Goal", false);
+            app.focus_note = true;
+            for _ in 0..3 {
+                frame(&ctx, &mut app, vec![]);
+            }
+            for _ in 0..3 {
+                frame(&ctx, &mut app, vec![egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }]);
+            }
+            let text = &app.vault.notes[app.current.unwrap()].text;
+            assert!(text.contains("[[Goal]]") && !text.contains("[[Aim]]"), "editing {editing}: {text}");
+        }
     }
 
     #[test]

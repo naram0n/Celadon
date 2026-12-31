@@ -9,11 +9,18 @@ pub struct Entry {
     note: Option<usize>,
     /// Its path in the vault, if it is a folder.
     pub folder: Option<String>,
+    /// The same for an image board.
+    pub board: Option<String>,
     pub path: PathBuf,
 }
 
 pub fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The name of a note, folder or board as it is shown.
+pub fn title(path: &str) -> &str {
+    file_name(path).trim_end_matches(vault::BOARD)
 }
 
 pub fn parent(path: &str) -> &str {
@@ -60,6 +67,7 @@ impl App {
             let title = match t {
                 Tab::Home => "Home",
                 Tab::Note(n) => file_name(n),
+                Tab::Board(n) => title(n),
             };
             let on = k == self.active;
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), egui::Sense::click());
@@ -99,7 +107,7 @@ impl App {
             let c = if resp.hovered() { p.text } else { p.muted };
             icons::paint(ui.painter(), Rect::from_center_size(rect.left_center() + Vec2::new(8.0, 0.0), Vec2::splat(16.0)), "settings", c);
             ui.painter().text(rect.left_center() + Vec2::new(26.0, 0.0), egui::Align2::LEFT_CENTER, "Settings", bold(14.0), p.text);
-            let total = format!("{}, {}", plural(self.vault.notes.len(), "note"), plural(self.vault.folders.len(), "folder"));
+            let total = format!("{}, {}", plural(self.vault.notes.len(), "note"), plural(self.vault.folders.iter().filter(|f| !vault::is_board(f)).count(), "folder"));
             ui.painter().text(rect.right_center(), egui::Align2::RIGHT_CENTER, total, FontId::proportional(12.0), p.muted);
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.settings = Some(Page::General);
@@ -141,14 +149,17 @@ impl App {
 
     fn note_entry(&self, i: usize) -> Entry {
         let n = &self.vault.notes[i];
-        Entry { title: n.title().into(), note: Some(i), folder: None, path: n.path.clone() }
+        Entry { title: n.title().into(), note: Some(i), folder: None, board: None, path: n.path.clone() }
     }
 
     /// What is in one folder: folders and then the rest, by name, or as arranged by hand.
     pub fn entries(&self, folder: &str) -> Vec<Entry> {
         let notes = (0..self.vault.notes.len()).filter(|&i| self.vault.notes[i].folder() == folder).map(|i| self.note_entry(i));
-        let files = self.other_files().iter().filter(|n| parent(n) == folder).map(|n| Entry { title: file_name(n).into(), note: None, folder: None, path: self.vault.file(n) });
-        let folders = self.vault.folders.iter().filter(|f| parent(f) == folder).map(|f| Entry { title: file_name(f).into(), note: None, folder: Some(f.clone()), path: self.vault.file(f) });
+        let files = self.other_files().iter().filter(|n| parent(n) == folder).map(|n| Entry { title: file_name(n).into(), note: None, folder: None, board: None, path: self.vault.file(n) });
+        let folders = self.vault.folders.iter().filter(|f| parent(f) == folder).map(|f| {
+            let own = |board| Some(f.clone()).filter(|_| vault::is_board(f) == board);
+            Entry { title: title(f).into(), note: None, folder: own(false), board: own(true), path: self.vault.file(f) }
+        });
         let mut out: Vec<Entry> = folders.chain(notes).chain(files).collect();
         out.sort_by_key(|e| e.title.to_lowercase());
         self.arrange(&mut out);
@@ -201,6 +212,9 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if icons::button(ui, "square-pen", "Add new note", 24.0, accent(), p.hover, false).clicked() {
                     self.new_note();
+                }
+                if icons::button(ui, "image-plus", "Add new image board", 24.0, accent(), p.hover, false).clicked() {
+                    self.new_board();
                 }
                 if icons::button(ui, "folder-plus", "Add new folder", 24.0, accent(), p.hover, false).clicked() {
                     match self.vault.create_folder(here.as_deref().unwrap_or(""), "Untitled") {
@@ -256,11 +270,12 @@ impl App {
         }
         let mut go: Option<Loc> = None;
         let mut outside: Option<PathBuf> = None;
+        let mut board: Option<(String, bool)> = None;
         // What was picked in a row's right-click menu. A cell, because search results and rows both set it.
         let act = std::cell::Cell::new(None);
         let menu = |r: &egui::Response, name: &str, folder: bool| {
             r.context_menu(|ui| {
-                if let Some(a) = self.item_menu(ui, folder) {
+                if let Some(a) = self.item_menu(ui, folder, vault::is_board(name)) {
                     act.set(Some((a, name.to_string(), folder)));
                 }
             });
@@ -275,7 +290,7 @@ impl App {
                 if self.set.is(F::Bookmarks) && ui.button(if self.bookmarked(i) { "Remove bookmark" } else { "Bookmark" }).clicked() {
                     mark.set(Some(i));
                 }
-                if let Some(a) = self.item_menu(ui, false) {
+                if let Some(a) = self.item_menu(ui, false, false) {
                     act.set(Some((a, self.vault.notes[i].name.clone(), false)));
                 }
             });
@@ -311,15 +326,21 @@ impl App {
                     let e = &entries[k];
                     let icon = match &e.folder {
                         Some(f) => Some(self.own_icon(f, true).unwrap_or(("folder-open", accent()))),
+                        None if e.board.is_some() => Some(self.own_icon(e.board.as_ref().unwrap(), true).unwrap_or(("images", accent()))),
                         None => e.note.and_then(|i| self.own_icon(&self.vault.notes[i].name, false)),
                     };
                     item(ui, icon, &e.title, self.text_color(&paths[k], e.folder.is_some()), None, count, lit, &p)
                 };
+                // How much is in each folder.
+                let mut sizes: HashMap<&str, usize> = HashMap::new();
+                for f in self.vault.folders.iter().chain(self.other_files()).map(|p| parent(p)).chain(self.vault.notes.iter().map(|n| n.folder())) {
+                    *sizes.entry(f).or_default() += 1;
+                }
                 let mut entry = |ui: &mut egui::Ui, k: usize| {
                     let e = &entries[k];
-                    let name = e.folder.as_deref().or(e.note.map(|i| self.vault.notes[i].name.as_str()));
+                    let name = e.folder.as_deref().or(e.board.as_deref()).or(e.note.map(|i| self.vault.notes[i].name.as_str()));
                     let lit = name.is_some() && name == flash.as_deref();
-                    let inside = e.folder.as_ref().filter(|_| !arranging).map(|f| self.vault.folders.iter().filter(|x| parent(x) == f).count() + self.vault.notes.iter().filter(|n| n.folder() == f).count() + self.other_files().iter().filter(|n| parent(n) == f).count());
+                    let inside = e.folder.as_ref().filter(|_| !arranging).map(|f| sizes.get(f.as_str()).copied().unwrap_or(0));
                     let r = row(ui, k, inside, lit);
                     if lit {
                         r.scroll_to_me(Some(egui::Align::Center));
@@ -329,6 +350,13 @@ impl App {
                             go = Some(Loc::Folder(f.clone()));
                         }
                         menu(&r, f, true);
+                        return r;
+                    }
+                    if let Some(b) = &e.board {
+                        menu(&r, b, true);
+                        if r.clicked() || r.middle_clicked() {
+                            board = Some((b.clone(), ctrl || r.middle_clicked()));
+                        }
                         return r;
                     }
                     if let Some(i) = e.note {
@@ -393,6 +421,9 @@ impl App {
         if let Some(i) = mark.get() {
             self.bookmark(i);
         }
+        if let Some((b, new_tab)) = board {
+            self.open_tab(Tab::Board(b.clone()), b, new_tab);
+        }
         if let Some(f) = outside {
             if let Err(e) = open_outside(&f) {
                 self.status = format!("Couldn't open that file: {e}");
@@ -417,15 +448,22 @@ impl App {
                 self.go_history(1);
             }
             ui.add_space(8.0);
-            let name = self.current.map(|i| self.vault.notes[i].name.as_str()).unwrap_or("Home");
+            let board = self.board_name();
+            let name = board.as_deref().or(self.current.map(|i| self.vault.notes[i].name.as_str())).unwrap_or("Home");
             let mut job = egui::text::LayoutJob::default();
-            for (text, color) in [(parent(name).split('/').filter(|s| !s.is_empty()).map(|s| format!("{s} / ")).collect::<String>(), p.muted), (file_name(name).to_string(), p.text)] {
+            for (text, color) in [(parent(name).split('/').filter(|s| !s.is_empty()).map(|s| format!("{s} / ")).collect::<String>(), p.muted), (title(name).to_string(), p.text)] {
                 job.append(&text, 0.0, egui::TextFormat { font_id: FontId::proportional(13.0), color, ..Default::default() });
             }
             ui.scope(|ui| {
                 ui.set_max_width(ui.available_width() - 80.0);
                 ui.add(egui::Label::new(job).truncate());
             });
+            if let Some(b) = board {
+                if icons::button(ui, "pencil-line", "Rename", 26.0, p.muted, p.hover, false).clicked() {
+                    self.act(files::Act::Rename, b, true);
+                }
+                return;
+            }
             if self.current.is_none() {
                 return;
             }

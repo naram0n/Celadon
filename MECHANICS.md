@@ -66,7 +66,14 @@ random note is beside the explorer's arrange button.
 - Bionic Reading (off at first): 1 letter bold in words of 1 to 3, 2 in words of 4, else a share rounded up: 0.2 + 0.1 x fixation strength (3 by default, so half).
 - Custom Note Width: 50 % default; per-note widths are read from the vault.
 - Typing in the reading view: the text box is laid out like the finished text (same marker, indent, spacing), so nothing moves on a click; `markdown::tests::typing_moves_nothing` measures it.
-- Editing Toolbar: laid out as a ribbon (Font, Paragraph, Symbols, Insert, View) instead of the vault's list; font color starts at `#c0504d`, highlighter at yellow (`==text==`).
+- Editing Toolbar: laid out as a ribbon (Font, Paragraph, Symbols, Insert, View, File) instead of the vault's list; font color starts at `#c0504d`, highlighter at yellow (`==text==`).
+
+## Image boards (`boards.rs`, `canvas.rs`)
+
+- `<device>.json`: `{version, items: {id: [time, item or null]}}`. Merging keeps the newest of each item; null is a deleted one. A new time is always later than every known one, so a slow clock doesn't lose changes.
+- Pictures are named `<FNV-1a of the content>-<length>.<ending>` and never changed or deleted by the app.
+- Pan, zoom and selection are not saved: they would change the files on every look.
+- Pictures load at 256 to 4096 pixels, as large as they are shown; up to 512 MB of the larger ones stay loaded.
 
 ## Estimated
 

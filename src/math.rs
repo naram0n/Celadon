@@ -12,7 +12,7 @@ leq ≤ le ≤ leqslant ⩽ geq ≥ ge ≥ geqslant ⩾ neq ≠ ne ≠ approx �
 to → rightarrow → leftarrow ← gets ← leftrightarrow ↔ Rightarrow ⇒ implies ⟹ Leftarrow ⇐ Leftrightarrow ⇔ iff ⟺ mapsto ↦ uparrow ↑ downarrow ↓ rightleftharpoons ⇌ longrightarrow ⟶ \
 sum ∑ prod ∏ coprod ∐ int ∫ iint ∬ iiint ∭ oint ∮ bigcup ⋃ bigcap ⋂ bigoplus ⨁ bigotimes ⨂ \
 infty ∞ partial ∂ nabla ∇ forall ∀ exists ∃ nexists ∄ neg ¬ lnot ¬ emptyset ∅ varnothing ∅ angle ∠ triangle △ square □ prime ′ dots … ldots … cdots ⋯ vdots ⋮ ddots ⋱ therefore ∴ because ∵ \
-hbar ℏ ell ℓ Re ℜ Im ℑ aleph ℵ degree ° dagger † checkmark ✓ langle ⟨ rangle ⟩ lfloor ⌊ rfloor ⌋ lceil ⌈ rceil ⌉ lbrace { rbrace } vert | Vert ‖ backslash \\ euro € pounds £";
+hbar ℏ ell ℓ Re ℜ Im ℑ aleph ℵ degree ° dagger † checkmark ✓ langle ⟨ rangle ⟩ lfloor ⌊ rfloor ⌋ lceil ⌈ rceil ⌉ lbrace { rbrace } vert | Vert ‖ backslash \\ euro € pounds £ lvert | rvert | lVert ‖ rVert ‖ prec ≺ succ ≻ Longrightarrow ⟹ Longleftrightarrow ⟺ longleftarrow ⟵ hookrightarrow ↪ nearrow ↗ searrow ↘";
 
 const FUNCTIONS: [&str; 30] = ["sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh", "coth", "log", "ln", "lg", "exp", "lim", "max", "min", "sup", "inf", "det", "dim", "ker", "gcd", "arg", "deg", "hom", "Pr"];
 /// Functions whose subscript goes underneath.
@@ -353,9 +353,49 @@ enum N {
     /// Base, below, above; `bool`: always over and under the base.
     Script(Box<N>, Option<Box<N>>, Option<Box<N>>, bool),
     Fence(char, Box<N>, char),
-    Table(Vec<Vec<N>>, bool),
+    Table(Vec<Vec<N>>, Side),
     Accent(&'static str, Box<N>),
     Space(f32),
+    Bold(Box<N>),
+    Color(Color32, Box<N>),
+    /// A bracket of a given size: half its height in ems.
+    Big(char, f32),
+    /// A brace over (`true`) or under something.
+    Brace(bool, Box<N>),
+}
+
+/// Where the cells of a table's columns are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Side {
+    Left,
+    Middle,
+    /// Right and left in turn, so the signs between them stand below each other.
+    Signs,
+}
+
+/// The same with upright letters.
+fn upright(n: N) -> N {
+    match n {
+        N::Sym(s, _) => N::Sym(s, true),
+        N::Row(v) => N::Row(v.into_iter().map(upright).collect()),
+        N::Script(b, x, y, l) => N::Script(upright(*b).into(), x, y, l),
+        n => n,
+    }
+}
+
+/// A length such as "1em" in ems.
+fn ems(s: &str) -> Option<f32> {
+    let n = s.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = match s[n.len()..].trim() {
+        "em" => 1.0,
+        "ex" => 0.43,
+        "mu" => 1.0 / 18.0,
+        "pt" => 0.1,
+        "mm" => 0.28,
+        "cm" => 2.8,
+        _ => return None,
+    };
+    n.trim().parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| (n * unit).clamp(-5.0, 50.0))
 }
 
 struct Parser<'a> {
@@ -434,6 +474,43 @@ impl<'a> Parser<'a> {
         n.unwrap_or(N::Row(Vec::new()))
     }
 
+    /// What `\frac` takes: "12" are two things.
+    fn part(&mut self) -> Box<N> {
+        self.s = self.s.trim_start();
+        let digit = self.s.starts_with(|c: char| c.is_ascii_digit());
+        if digit { N::Sym(self.next().unwrap().into(), true) } else { self.arg() }.into()
+    }
+
+    /// The letters of `{…}`, or the next one, changed by `to`.
+    fn letters(&mut self, to: impl Fn(char) -> char) -> N {
+        self.s = self.s.trim_start();
+        let s: String = if self.s.starts_with('{') { self.raw().into() } else { self.next().into_iter().collect() };
+        N::Sym(s.chars().map(to).collect(), true)
+    }
+
+    /// Cells between "&" and "\\".
+    fn rows(&mut self) -> Vec<Vec<N>> {
+        let mut rows = vec![Vec::new()];
+        loop {
+            let cell = self.row(false);
+            rows.last_mut().unwrap().push(cell);
+            if self.eat("&") {
+            } else if self.eat("\\\\") {
+                // "\\[4pt]": more space, which isn't given here.
+                if let Some((_, rest)) = self.s.strip_prefix('[').and_then(|r| r.split_once(']')).filter(|(n, _)| ems(n).is_some()) {
+                    self.s = rest;
+                }
+                rows.push(Vec::new());
+            } else if self.eat("}") {
+                // A stray bracket.
+            } else {
+                break;
+            }
+        }
+        rows.retain(|r| r.iter().any(|c| *c != N::Row(Vec::new())));
+        rows
+    }
+
     /// The raw text of `{…}`.
     fn raw(&mut self) -> &'a str {
         self.s = self.s.trim_start();
@@ -487,8 +564,8 @@ impl<'a> Parser<'a> {
         };
         self.s = &self.s[1 + name.len()..];
         Some(match name {
-            "frac" | "dfrac" | "tfrac" | "cfrac" => N::Frac(self.arg().into(), self.arg().into(), true),
-            "binom" => N::Fence('(', N::Frac(self.arg().into(), self.arg().into(), false).into(), ')'),
+            "frac" | "dfrac" | "tfrac" | "cfrac" => N::Frac(self.part(), self.part(), true),
+            "binom" => N::Fence('(', N::Frac(self.part(), self.part(), false).into(), ')'),
             "sqrt" => {
                 self.s = self.s.trim_start();
                 let index = self.eat("[").then(|| {
@@ -509,37 +586,58 @@ impl<'a> Parser<'a> {
                 if env == "array" {
                     self.raw();
                 }
-                let mut rows = vec![Vec::new()];
-                loop {
-                    let cell = self.row(false);
-                    rows.last_mut().unwrap().push(cell);
-                    if self.eat("&") {
-                    } else if self.eat("\\\\") {
-                        rows.push(Vec::new());
-                    } else if self.eat("}") {
-                        // A stray bracket.
-                    } else {
-                        break;
-                    }
-                }
+                let rows = self.rows();
                 if self.eat("\\end") {
                     self.raw();
                 }
-                rows.retain(|r| r.iter().any(|c| *c != N::Row(Vec::new())));
-                let left = matches!(env, "cases" | "aligned" | "align" | "split");
-                let t = N::Table(rows, left);
+                let side = match env {
+                    "cases" | "dcases" => Side::Left,
+                    "aligned" | "align" | "split" | "eqnarray" => Side::Signs,
+                    _ => Side::Middle,
+                };
+                let t = N::Table(rows, side);
                 match env {
                     "pmatrix" => N::Fence('(', t.into(), ')'),
                     "bmatrix" => N::Fence('[', t.into(), ']'),
                     "vmatrix" => N::Fence('|', t.into(), '|'),
-                    "cases" => N::Fence('{', t.into(), '.'),
+                    "Bmatrix" => N::Fence('{', t.into(), '}'),
+                    "Vmatrix" => N::Fence('‖', t.into(), '‖'),
+                    "cases" | "dcases" => N::Fence('{', t.into(), '.'),
                     _ => t,
                 }
             }
-            "text" | "textrm" | "textbf" | "textit" | "mbox" => N::Text(self.raw().into()),
-            "mathrm" | "operatorname" => N::Func(self.raw().trim().into()),
-            "mathbb" => {
-                let up = |c: char| match c {
+            "text" | "textrm" | "textit" | "mbox" => N::Text(self.raw().into()),
+            "textbf" => N::Bold(N::Text(self.raw().into()).into()),
+            "operatorname" => N::Func(self.raw().trim().into()),
+            // "\mathrm{kg}" is one word, "\mathrm{m^2}" has more in it.
+            "mathrm" => {
+                let r = self.raw();
+                if r.chars().all(|c| c.is_alphanumeric() || c == ' ') { N::Sym(r.trim().into(), true) } else { upright(Parser { s: r, depth: self.depth + 1 }.row(false)) }
+            }
+            "color" => {
+                let c = crate::graphs::color(self.raw());
+                let rest = self.row(false);
+                c.map_or(rest.clone(), |c| N::Color(c, rest.into()))
+            }
+            "textcolor" => {
+                let c = crate::graphs::color(self.raw());
+                let n = self.arg();
+                c.map_or(n.clone(), |c| N::Color(c, n.into()))
+            }
+            "pmod" => N::Row(vec![N::Space(0.8), N::Sym("(".into(), true), N::Sym("mod".into(), true), N::Space(0.33), self.arg(), N::Sym(")".into(), true)]),
+            // (Not in NAMES: what is copied out of a drawing has "<".)
+            "lt" => N::Sym("<".into(), true),
+            "gt" => N::Sym(">".into(), true),
+            "colon" => N::Sym(":".into(), true),
+            "bmod" | "mod" => N::Row(vec![N::Space(0.22), N::Sym("mod".into(), true), N::Space(0.22)]),
+            "tag" => N::Row(vec![N::Space(2.0), N::Text(format!("({})", self.raw()))]),
+            "substack" => N::Table(Parser { s: self.raw(), depth: self.depth + 1 }.rows(), Side::Middle),
+            "overbrace" | "underbrace" => N::Script(N::Brace(name == "overbrace", self.arg().into()).into(), None, None, true),
+            "hspace" => {
+                self.eat("*");
+                N::Space(ems(self.raw()).unwrap_or(0.0))
+            }
+            "mathbb" => self.letters(|c| match c {
                     'C' => 'ℂ',
                     'H' => 'ℍ',
                     'N' => 'ℕ',
@@ -549,10 +647,32 @@ impl<'a> Parser<'a> {
                     'Z' => 'ℤ',
                     'A'..='Z' => char::from_u32(0x1d538 + c as u32 - 'A' as u32).unwrap_or(c),
                     c => c,
-                };
-                N::Sym(self.raw().chars().map(up).collect(), true)
-            }
-            "mathbf" | "mathcal" | "mathit" | "boldsymbol" | "bm" | "mathsf" => self.arg(),
+            }),
+            "mathcal" | "mathscr" => self.letters(|c| match c {
+                'B' => 'ℬ',
+                'E' => 'ℰ',
+                'F' => 'ℱ',
+                'H' => 'ℋ',
+                'I' => 'ℐ',
+                'L' => 'ℒ',
+                'M' => 'ℳ',
+                'R' => 'ℛ',
+                'A'..='Z' => char::from_u32(0x1d49c + c as u32 - 'A' as u32).unwrap_or(c),
+                c => c,
+            }),
+            "mathfrak" => self.letters(|c| match c {
+                'C' => 'ℭ',
+                'H' => 'ℌ',
+                'I' => 'ℑ',
+                'R' => 'ℜ',
+                'Z' => 'ℨ',
+                'A'..='Z' => char::from_u32(0x1d504 + c as u32 - 'A' as u32).unwrap_or(c),
+                'a'..='z' => char::from_u32(0x1d51e + c as u32 - 'a' as u32).unwrap_or(c),
+                c => c,
+            }),
+            "mathbf" => N::Bold(upright(self.arg()).into()),
+            "boldsymbol" | "bm" => N::Bold(self.arg().into()),
+            "mathit" | "mathsf" => self.arg(),
             "overset" | "stackrel" => {
                 let over = self.arg();
                 N::Script(self.arg().into(), None, Some(over.into()), true)
@@ -577,7 +697,11 @@ impl<'a> Parser<'a> {
             "qquad" => N::Space(2.0),
             "{" | "}" | "%" | "#" | "&" | "$" | "_" => N::Sym(name.into(), true),
             "|" => N::Sym("‖".into(), true),
-            "limits" | "nolimits" | "displaystyle" | "textstyle" | "big" | "Big" | "bigl" | "bigr" | "Bigl" | "Bigr" | "nonumber" => return None,
+            "big" | "bigl" | "bigr" | "bigm" => N::Big(self.delimiter(), 0.65),
+            "Big" | "Bigl" | "Bigr" | "Bigm" | "middle" => N::Big(self.delimiter(), 0.9),
+            "bigg" | "biggl" | "biggr" | "biggm" => N::Big(self.delimiter(), 1.2),
+            "Bigg" | "Biggl" | "Biggr" | "Biggm" => N::Big(self.delimiter(), 1.5),
+            "limits" | "nolimits" | "displaystyle" | "textstyle" | "nonumber" | "notag" | "hline" => return None,
             _ if FUNCTIONS.contains(&name) => N::Func(name.into()),
             _ => match (ACCENTS.iter().find(|a| a.0 == name), names().find(|n| n.0 == name)) {
                 (Some(a), _) => N::Accent(a.0, self.arg().into()),
@@ -633,18 +757,23 @@ impl Part {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Layout<'a> {
     ui: &'a egui::Ui,
     color: Color32,
     body: f32,
+    bold: bool,
 }
+
+/// A left "{": from the outside (0) to the inside (1), and from top to bottom.
+const BRACE: [(f32, f32); 13] = [(1.0, -1.0), (0.7, -0.97), (0.52, -0.88), (0.5, -0.75), (0.5, -0.2), (0.4, -0.07), (0.1, 0.0), (0.4, 0.07), (0.5, 0.2), (0.5, 0.75), (0.52, 0.88), (0.7, 0.97), (1.0, 1.0)];
 
 /// How far the middle of a fraction's line is above the baseline, in ems.
 const AXIS: f32 = 0.26;
 
 impl Layout<'_> {
     fn glyphs(&self, s: &str, upright: bool, size: f32) -> Part {
-        let family = if upright { typeface::family("Cambria Math", false, false) } else { typeface::family("Cambria", false, true) };
+        let family = if upright && !self.bold { typeface::exact("Cambria Math", false, false) } else { typeface::exact("Cambria", self.bold, !upright) };
         let g = self.ui.painter().layout_no_wrap(s.into(), FontId::new(size, family), self.color);
         let Some(row) = g.rows.first() else { return Part::default() };
         let base = row.pos.y + row.glyphs.first().map_or(0.0, |g| g.pos.y);
@@ -665,7 +794,8 @@ impl Layout<'_> {
         match n {
             N::Sym(s, _) => s.chars().next().map_or(Class::Ord, class),
             N::Func(_) => Class::Op,
-            N::Script(b, ..) => Self::class(b),
+            N::Script(b, ..) | N::Bold(b) | N::Color(_, b) => Self::class(b),
+            N::Big(c, _) => class(*c),
             N::Frac(..) | N::Fence(..) | N::Table(..) => Class::Inner,
             _ => Class::Ord,
         }
@@ -720,6 +850,18 @@ impl Layout<'_> {
             N::Sym(s, upright) => self.glyphs(s, *upright, size),
             N::Text(s) | N::Func(s) => self.glyphs(s, true, size),
             N::Space(em) => Part { w: em * size, ..Default::default() },
+            N::Bold(n) => Layout { bold: true, ..*self }.lay(n, size, display),
+            N::Color(color, n) => Layout { color: *color, ..*self }.lay(n, size, display),
+            N::Big(c, half) => self.delimiter(*c, half * size, size),
+            N::Brace(over, body) => {
+                let mut out = self.lay(body, size, display);
+                let (w, deep) = (out.w, size * 0.25);
+                let edge = if *over { -out.up - size * 0.1 } else { out.down + size * 0.1 };
+                let line = BRACE.iter().map(|&(x, y)| Vec2::new((y + 1.0) / 2.0 * w, edge + (1.0 - x) * deep * if *over { -1.0 } else { 1.0 })).collect();
+                out.items.push(Item::Line(line, self.line(size)));
+                if *over { out.up += size * 0.1 + deep } else { out.down += size * 0.1 + deep }
+                out
+            }
             N::Frac(a, b, ruled) => {
                 let inner = if display { size } else { small };
                 let (a, b) = (self.lay(a, inner, false), self.lay(b, inner, false));
@@ -816,21 +958,28 @@ impl Layout<'_> {
                 out.put(right, Vec2::new(x + bw, 0.0));
                 out
             }
-            N::Table(rows, left) => {
+            N::Table(rows, side) => {
                 let cells: Vec<Vec<Part>> = rows.iter().map(|r| r.iter().map(|c| self.lay(c, size, false)).collect()).collect();
                 let cols = cells.iter().map(Vec::len).max().unwrap_or(0);
                 let widths: Vec<f32> = (0..cols).map(|c| cells.iter().filter_map(|r| r.get(c)).map(|p| p.w).fold(0.0, f32::max)).collect();
                 let heights: Vec<(f32, f32)> = cells.iter().map(|r| r.iter().fold((size * 0.6, size * 0.2), |h, p| (h.0.max(p.up), h.1.max(p.down)))).collect();
-                let (gx, gy) = (size * 0.8, size * 0.35);
+                let gy = size * 0.35;
+                // Lined up at a sign: "a" and "= b" belong together.
+                let gap = |c: usize| if c + 1 >= cols { 0.0 } else { size * if *side != Side::Signs { 0.8 } else if c % 2 == 0 { 0.28 } else { 1.5 } };
                 let total = heights.iter().map(|h| h.0 + h.1 + gy).sum::<f32>() - gy;
-                let mut out = Part { w: widths.iter().sum::<f32>() + gx * cols.saturating_sub(1) as f32, ..Default::default() };
+                let mut out = Part { w: widths.iter().sum::<f32>() + (0..cols).map(gap).sum::<f32>(), ..Default::default() };
                 let mut y = -axis - total / 2.0;
                 for (r, h) in cells.into_iter().zip(heights) {
                     let mut x = 0.0;
                     for (c, p) in r.into_iter().enumerate() {
-                        let dx = if *left { 0.0 } else { (widths[c] - p.w) / 2.0 };
+                        let share = match side {
+                            Side::Middle => 0.5,
+                            Side::Signs if c % 2 == 0 => 1.0,
+                            _ => 0.0,
+                        };
+                        let dx = (widths[c] - p.w) * share;
                         out.put(p, Vec2::new(x + dx, y + h.0));
-                        x += widths[c] + gx;
+                        x += widths[c] + gap(c);
                     }
                     y += h.0 + h.1 + gy;
                 }
@@ -882,7 +1031,7 @@ impl Layout<'_> {
             '⟨' | '⟩' => vec![curve(&[(0.9, -1.0), (0.1, 0.0), (0.9, 1.0)])],
             '|' => vec![curve(&[(0.5, -1.0), (0.5, 1.0)])],
             '‖' => vec![curve(&[(0.25, -1.0), (0.25, 1.0)]), curve(&[(0.75, -1.0), (0.75, 1.0)])],
-            _ => vec![curve(&[(1.0, -1.0), (0.7, -0.97), (0.52, -0.88), (0.5, -0.75), (0.5, -0.2), (0.4, -0.07), (0.1, 0.0), (0.4, 0.07), (0.5, 0.2), (0.5, 0.75), (0.52, 0.88), (0.7, 0.97), (1.0, 1.0)])],
+            _ => vec![curve(&BRACE)],
         };
         if ")]}⌋⌉⟩".contains(c) {
             lines.iter_mut().flatten().for_each(|p| p.x = w - p.x);
@@ -902,19 +1051,18 @@ fn middle(ui: &egui::Ui, part: &Part, size: f32) -> (f32, f32) {
 
 /// The height of an equation within a line of text.
 pub fn height(ui: &egui::Ui, latex: &str, size: f32) -> f32 {
-    let part = Layout { ui, color: Color32::WHITE, body: size }.lay(&parse(latex), size, false);
+    let part = Layout { ui, color: Color32::WHITE, body: size, bold: false }.lay(&parse(latex), size, false);
     middle(ui, &part, size).1 * 2.0
 }
 
 /// Draw LaTeX. `display`: on a line of its own, with room for limits above and below. Too wide a one gets smaller.
-pub fn show(ui: &mut egui::Ui, latex: &str, size: f32, display: bool) -> egui::Response {
-    let color = crate::pal().text;
+pub fn show(ui: &mut egui::Ui, latex: &str, size: f32, display: bool, color: Color32) -> egui::Response {
     let tree = parse(latex);
-    let mut part = Layout { ui, color, body: size }.lay(&tree, size, display);
+    let mut part = Layout { ui, color, body: size, bold: false }.lay(&tree, size, display);
     let room = ui.max_rect().width() - 4.0;
     if part.w > room && room > 40.0 {
         let size = (size * room / part.w).max(6.0);
-        part = Layout { ui, color, body: size }.lay(&tree, size, display);
+        part = Layout { ui, color, body: size, bold: false }.lay(&tree, size, display);
     }
     let (middle, half) = middle(ui, &part, size);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(part.w + size * 0.12, half * 2.0), egui::Sense::hover());
@@ -952,7 +1100,15 @@ mod tests {
     #[test]
     fn any_text_can_be_read_as_latex() {
         assert_eq!(parse("x^2"), N::Script(N::Sym("x".into(), false).into(), None, Some(N::Sym("2".into(), true).into()), false));
-        assert_eq!(parse("\\frac12"), N::Frac(N::Sym("12".into(), true).into(), N::Row(vec![]).into(), true));
+        let digit = |s: &str| N::Sym(s.into(), true);
+        assert_eq!(parse("\\frac12"), N::Frac(digit("1").into(), digit("2").into(), true));
+        assert_eq!(parse("\\mathbf{v}\\mathbb R"), N::Row(vec![N::Bold(digit("v").into()), digit("ℝ")]));
+        assert_eq!(parse("\\color{red}x"), N::Color(crate::graphs::color("red").unwrap(), N::Sym("x".into(), false).into()));
+        assert_eq!(parse("\\begin{Bmatrix} a \\\\[4pt] b \\end{Bmatrix}"), N::Fence('{', N::Table(vec![vec![N::Sym("a".into(), false)], vec![N::Sym("b".into(), false)]], Side::Middle).into(), '}'));
+        // None of these shows as its own name.
+        for s in ["\\bigg(x\\bigg)", "\\pmod{n}", "\\lVert x\\rVert", "\\overbrace{ab}^{n}", "\\underbrace{ab}_{n}", "\\substack{a\\\\b}", "\\hspace{1em}", "\\mathcal{L}\\mathfrak g", "\\textcolor{blue}{x}", "a \\bmod b", "\\mathrm{m^2}", "x\\tag{1}"] {
+            assert!(!format!("{:?}", parse(s)).contains("Text(\"\\\\"), "{s}");
+        }
         // Half-typed and broken ones end and don't crash.
         for s in ["\\", "}", "{", "\\frac{", "\\left(", "\\right)", "^", "_^", "\\begin{pmatrix} 1 & 2 \\\\ 3", "&&", "\\end{x}", "\\sqrt[", "é\\é", "x'''", "\\begin{a}}}", "\\not"] {
             parse(s);

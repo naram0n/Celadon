@@ -75,6 +75,11 @@ impl Vault {
             .or_else(|| self.notes.iter().position(|n| n.title().to_lowercase() == t))
     }
 
+    /// The same for a link in a note of `folder`: [text](Note.md) starts there, [[Note]] at the top of the vault.
+    pub fn find_from(&self, folder: &str, target: &str) -> Option<usize> {
+        near(folder, target).and_then(|n| self.find(&n)).or_else(|| self.find(target))
+    }
+
     /// Create a note (and its folders) and return its index. Existing notes are never overwritten.
     pub fn create(&mut self, name: &str, text: &str) -> std::io::Result<usize> {
         let name = clean_name(name);
@@ -101,7 +106,8 @@ impl Vault {
     }
 
     fn position(&self, name: &str) -> Option<usize> {
-        self.notes.iter().position(|n| n.name.eq_ignore_ascii_case(name))
+        let name = name.to_lowercase();
+        self.notes.iter().position(|n| n.name.to_lowercase() == name)
     }
 
     /// Sort after a change and say where `name` ended up.
@@ -122,6 +128,30 @@ impl Vault {
         fs::create_dir_all(self.root.join(&name))?;
         self.add_folders(&format!("{name}/x"));
         Ok(name)
+    }
+
+    /// Returns its path in the vault, like a folder's.
+    pub fn create_board(&mut self, folder: &str) -> std::io::Result<String> {
+        let path = free_path(&self.file(folder), "Untitled", BOARD);
+        fs::create_dir_all(&path)?;
+        let title = path.file_name().unwrap().to_string_lossy();
+        let name = if folder.is_empty() { title.to_string() } else { format!("{folder}/{title}") };
+        self.add_folders(&format!("{name}/x"));
+        Ok(name)
+    }
+
+    pub fn trash_board(&mut self, name: &str, forever: bool) -> std::io::Result<()> {
+        let path = self.file(name);
+        if forever {
+            fs::remove_dir_all(path)?;
+        } else {
+            let trash = self.root.join(".trash");
+            fs::create_dir_all(&trash)?;
+            let title = name.rsplit('/').next().unwrap_or(name).trim_end_matches(BOARD);
+            fs::rename(path, free_path(&trash, title, BOARD))?;
+        }
+        self.folders.retain(|f| f != name);
+        Ok(())
     }
 
     fn add_folders(&mut self, note: &str) {
@@ -183,7 +213,7 @@ impl Vault {
         let new_name = clean_name(new_name);
         let path = self.file(&format!("{new_name}.md"));
         // Changing only upper/lower case points at the same file on Windows, so that one is fine.
-        if path.exists() && !self.notes[i].name.eq_ignore_ascii_case(&new_name) {
+        if path.exists() && self.notes[i].name.to_lowercase() != new_name.to_lowercase() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a note with that name already exists"));
         }
         if let Some(dir) = path.parent() {
@@ -199,14 +229,14 @@ impl Vault {
     /// Rename or move a folder with everything in it. Never merges it into one that is already there.
     pub fn rename_folder(&mut self, old: &str, new: &str) -> std::io::Result<()> {
         let to = self.file(new);
-        if to.exists() && !old.eq_ignore_ascii_case(new) {
+        if to.exists() && old.to_lowercase() != new.to_lowercase() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a folder with that name already exists"));
         }
         if let Some(dir) = to.parent() {
             fs::create_dir_all(dir)?;
         }
         fs::rename(self.file(old), &to)?;
-        let inside = |p: &str| p.strip_prefix(old).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| format!("{new}{r}"));
+        let inside = |p: &str| moved(p, old, new);
         for k in 0..self.notes.len() {
             // (A note beside the folder may have the folder's name.)
             if let Some(name) = inside(&self.notes[k].name).filter(|_| self.notes[k].name != old) {
@@ -233,21 +263,25 @@ impl Vault {
         // The bare title is enough unless another note has the same one.
         let unique = !self.notes.iter().enumerate().any(|(k, n)| k != i && n.title().eq_ignore_ascii_case(title));
         let new = if unique { title } else { &new_name };
-        self.relinked(|target| (target.rsplit('/').next().unwrap().to_lowercase() == old && self.find(target) == Some(i)).then(|| new.to_string()))
+        let wiki = |target: &str| (target.rsplit('/').next().unwrap().to_lowercase() == old && self.find(target) == Some(i)).then(|| new.to_string());
+        self.relinked(wiki, |k| if k == i { new_name.clone() } else { self.notes[k].name.clone() })
     }
 
     /// The same for links that name `folder`, once it is called `new_name`.
     pub fn folder_link_edits(&self, folder: &str, new_name: &str) -> Vec<(String, String)> {
-        self.relinked(|target| {
+        let wiki = |target: &str| {
             let (head, rest) = (target.get(..folder.len())?, target.get(folder.len()..)?);
             (rest.starts_with('/') && head.to_lowercase() == folder.to_lowercase()).then(|| format!("{new_name}{rest}"))
-        })
+        };
+        // (A note beside the folder may have the folder's name.)
+        self.relinked(wiki, |k| moved(&self.notes[k].name, folder, new_name).filter(|_| self.notes[k].name != folder).unwrap_or_else(|| self.notes[k].name.clone()))
     }
 
-    /// Notes in which `new` gives some link another target, with their text after that.
-    fn relinked(&self, new: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    /// Notes with links to change, and their text after that. `new`: another target for a [[link]]. `name`: what a note will
+    /// be called; [text](Note.md) links are paths from one note to the other, so both ends count.
+    fn relinked(&self, new: impl Fn(&str) -> Option<String>, name: impl Fn(usize) -> String) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        for n in &self.notes {
+        for (i, n) in self.notes.iter().enumerate() {
             let (mut text, mut rest, mut hit) = (String::new(), n.text.as_str(), false);
             while let Some(k) = rest.find("[[") {
                 text.push_str(&rest[..k + 2]);
@@ -260,8 +294,31 @@ impl Vault {
                     hit = true;
                 }
             }
+            text.push_str(rest);
+            let own = name(i);
+            let folder = own.rsplit_once('/').map_or("", |x| x.0);
+            let (done, mut from) = (std::mem::take(&mut text), 0);
+            while let Some(k) = done[from..].find("](").map(|k| from + k + 2) {
+                text.push_str(&done[from..k]);
+                from = k;
+                let url = &done[k..k + done[k..].find([')', '\n']).unwrap_or(done.len() - k)];
+                let Some(target) = crate::markdown::link_path(url) else { continue };
+                let Some(to) = self.find_from(n.folder(), &target) else { continue };
+                let new = name(to);
+                let path = way(folder, &new);
+                // Nothing moved, or both did and the way between them is the same.
+                let same = path == way(n.folder(), &self.notes[to].name) && near(folder, &target).is_some_and(|x| x.to_lowercase() == new.to_lowercase());
+                if same || (new == self.notes[to].name && folder == n.folder()) {
+                    continue;
+                }
+                // Any "#part" and title stay.
+                let len = url.find(" \"").unwrap_or(url.len());
+                text.push_str(&path);
+                from += url[..len].find('#').map_or(len, |h| if url.starts_with('<') { len } else { h });
+                hit = true;
+            }
             if hit {
-                out.push((n.name.clone(), text + rest));
+                out.push((n.name.clone(), text + &done[from..]));
             }
         }
         out
@@ -283,13 +340,7 @@ impl Vault {
     fn trash_path(&self, title: &str) -> std::io::Result<PathBuf> {
         let trash = self.root.join(".trash");
         fs::create_dir_all(&trash)?;
-        let mut dest = trash.join(format!("{title}.md"));
-        let mut n = 1;
-        while dest.exists() {
-            dest = trash.join(format!("{title} {n}.md"));
-            n += 1;
-        }
-        Ok(dest)
+        Ok(free_path(&trash, title, ".md"))
     }
 
     pub fn unused_name(&self, base: &str) -> String {
@@ -303,14 +354,33 @@ impl Vault {
     }
 }
 
+/// Whether a folder is an image board (see `boards`).
+pub fn is_board(folder: &str) -> bool {
+    folder.ends_with(BOARD)
+}
+
+pub const BOARD: &str = ".board";
+
+/// `base` + `end` in `dir`, with a number between them if that is taken.
+pub fn free_path(dir: &Path, base: &str, end: &str) -> PathBuf {
+    let mut path = dir.join(format!("{base}{end}"));
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("{base} {n}{end}"));
+        n += 1;
+    }
+    path
+}
+
 fn disk_time(p: &Path) -> SystemTime {
     fs::metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
 /// Replace a file in one step, so a crash or power cut leaves the old text or the new, never half of it.
-pub fn write_safe(path: &Path, text: &str) -> std::io::Result<()> {
+pub fn write_safe(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // two threads may write in one folder
     let path = &fs::canonicalize(path).unwrap_or_else(|_| path.into()); // a link stays a link
-    let part = path.with_file_name(format!(".celadon-{}.part", std::process::id()));
+    let part = path.with_file_name(format!(".celadon-{}-{}.part", std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let mut f = fs::File::create(&part)?;
     // The new file stands for the old one: same creation date, same permissions.
     if let Ok(old) = fs::metadata(path) {
@@ -322,12 +392,18 @@ pub fn write_safe(path: &Path, text: &str) -> std::io::Result<()> {
         #[cfg(unix)]
         let _ = f.set_permissions(old.permissions());
     }
-    let written = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
+    let written = f.write_all(text.as_ref()).and_then(|_| f.sync_all());
     drop(f);
     // A program that has the file open may allow writing into it, but not replacing it.
-    let done = written.and_then(|_| fs::rename(&part, path).or_else(|_| fs::write(path, text)));
+    let done = written.and_then(|_| fs::rename(&part, path).or_else(|_| fs::write(path, text.as_ref())));
     let _ = fs::remove_file(&part);
     done
+}
+
+/// Whether `e` in `dir` is a link to a folder that `dir` is in: following it would go round and round.
+pub fn goes_round(dir: &Path, e: &fs::DirEntry) -> bool {
+    let round = || Some(fs::canonicalize(dir).ok()?.starts_with(fs::canonicalize(e.path()).ok()?));
+    e.file_type().is_ok_and(|t| t.is_symlink()) && round() != Some(false)
 }
 
 /// `old`: the notes as they are known, taken out as their files are found.
@@ -341,16 +417,27 @@ fn collect(root: &Path, dir: &Path, v: &mut Vault, old: &mut HashMap<PathBuf, No
         }
         let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
         if p.is_dir() {
-            v.folders.push(rel);
-            collect(root, &p, v, old);
-        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")) {
-            let (known, modified) = (old.remove(&p), disk_time(&p));
-            if let Some(n) = known.filter(|n| n.unsaved || n.modified == modified) {
-                v.notes.push(n);
+            if goes_round(dir, &e) {
                 continue;
             }
-            // Files that aren't UTF-8 text are left out: showing them empty would risk saving them empty.
-            let Ok(text) = fs::read_to_string(&p) else { continue };
+            // What is in a board is the board's own business.
+            let board = is_board(&rel);
+            v.folders.push(rel);
+            if !board {
+                collect(root, &p, v, old);
+            }
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")) {
+            let (known, modified) = (old.remove(&p), disk_time(&p));
+            if known.as_ref().is_some_and(|n| n.unsaved || n.modified == modified) {
+                v.notes.extend(known);
+                continue;
+            }
+            // Files that aren't UTF-8 text are left out: showing them empty would risk saving them empty. A note another
+            // program has locked stays as it was, with its old date, so it is read next time.
+            let Ok(text) = fs::read_to_string(&p) else {
+                v.notes.extend(known);
+                continue;
+            };
             v.notes.push(Note { name: rel[..rel.len() - 3].to_string(), modified, path: p, text, unsaved: false });
         } else {
             v.files.push(rel);
@@ -360,8 +447,37 @@ fn collect(root: &Path, dir: &Path, v: &mut Vault, old: &mut HashMap<PathBuf, No
 
 /// Strip characters Windows won't allow in file names; keep "/" for folders, but never climb out of the vault.
 pub fn clean_name(name: &str) -> String {
+    // (Windows leaves out dots at the end of a folder's name.)
     let s = name.split('/').map(clean_part).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
+    let s = s.split('/').map(|p| p.trim_end_matches(['.', ' '])).collect::<Vec<_>>().join("/") + &s[s.trim_end_matches(['.', ' ']).len()..];
     if s.is_empty() { "Untitled".into() } else { s }
+}
+
+/// Where `path` is once folder or note `old` is called `new` (None: it isn't in there).
+pub fn moved(path: &str, old: &str, new: &str) -> Option<String> {
+    path.strip_prefix(old).filter(|rest| rest.is_empty() || rest.starts_with('/')).map(|rest| format!("{new}{rest}"))
+}
+
+/// The note a path such as "../Note.md" means in a note of `folder`. None: not a path to a note.
+pub fn near(folder: &str, target: &str) -> Option<String> {
+    let mut path: Vec<&str> = folder.split('/').collect();
+    for part in target.strip_suffix(".md")?.split('/').filter(|p| *p != ".") {
+        if part == ".." {
+            path.pop();
+        } else {
+            path.push(part);
+        }
+    }
+    path.retain(|p| !p.is_empty());
+    Some(path.join("/"))
+}
+
+/// The way back: the address in a note of `folder` that means note `to`.
+fn way(folder: &str, to: &str) -> String {
+    let (from, to): (Vec<&str>, Vec<&str>) = (folder.split('/').filter(|p| !p.is_empty()).collect(), to.split('/').collect());
+    let same = from.iter().zip(&to[..to.len() - 1]).take_while(|(a, b)| a == b).count();
+    let path = "../".repeat(from.len() - same) + &to[same..].join("/") + ".md";
+    [("%", "%25"), (" ", "%20"), ("(", "%28"), (")", "%29"), ("#", "%23")].iter().fold(path, |p, (c, code)| p.replace(c, code))
 }
 
 /// One part of a name; "" when nothing in it is allowed. Names that start with a dot are hidden files, which aren't shown.
@@ -415,7 +531,60 @@ mod tests {
         assert_eq!(again.notes.len(), 2);
         assert!(again.folders.contains(&"Empty".to_string()));
         assert_eq!(clean_name("../../x: y"), "x y");
+        assert_eq!(clean_name("Etc./Inc. . /Wait..."), "Etc/Inc/Wait...");
         assert_eq!((clean_name(".Plan/ .b.c"), clean_part("?.")), ("Plan/b.c".to_string(), String::new()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_links_follow_their_note() {
+        let dir = std::env::temp_dir().join(format!("celadon-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut v = Vault::open(dir.clone()).unwrap();
+        for (name, text) in [("Plan", "[in](Box/In.md)"), ("Box/In", "[p](../Plan.md#a \"t\") [w](https://a.b/Plan.md) ![](x.png) [o](Other.md)"), ("Box/Other", "[[Plan]] [i](./In.md) [gone](Gone.md)")] {
+            v.create(name, text).unwrap();
+        }
+        let edit = |v: &Vault, from: &str, to: &str| v.link_edits(v.find(from).unwrap(), to);
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(edit(&v, "Plan", "My (new) plan"), vec![
+            s("Box/In", "[p](../My%20%28new%29%20plan.md#a \"t\") [w](https://a.b/Plan.md) ![](x.png) [o](Other.md)"),
+            s("Box/Other", "[[My (new) plan]] [i](./In.md) [gone](Gone.md)"),
+        ]);
+        // A note that moves keeps its own links working, too.
+        assert_eq!(edit(&v, "Box/In", "In"), vec![
+            s("Box/In", "[p](Plan.md#a \"t\") [w](https://a.b/Plan.md) ![](x.png) [o](Box/Other.md)"),
+            s("Box/Other", "[[Plan]] [i](../In.md) [gone](Gone.md)"),
+            s("Plan", "[in](In.md)"),
+        ]);
+        // Links between notes that move together stay.
+        assert_eq!(v.folder_link_edits("Box", "Crate"), vec![s("Plan", "[in](Crate/In.md)")]);
+        // Other letter case is the same file, accents too.
+        v.create("École", "").unwrap();
+        v.rename(v.find("École").unwrap(), "école").unwrap();
+        assert!(v.notes.iter().any(|n| n.name == "école"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Notes another program has locked stay in the list, and a link to a folder above doesn't repeat them.
+    #[cfg(windows)]
+    #[test]
+    fn locked_notes_and_folder_links() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("celadon-locked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut v = Vault::open(dir.clone()).unwrap();
+        v.create("A", "old").unwrap();
+        let linked = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(dir.join("loop")).arg(&dir).output().unwrap();
+        assert!(linked.status.success());
+        fs::write(dir.join("A.md"), "newer").unwrap();
+        v.notes[0].modified = SystemTime::UNIX_EPOCH;
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("A.md")).unwrap();
+        v.rescan();
+        assert_eq!((v.notes.len(), v.notes[0].text.as_str()), (1, "old"));
+        drop(lock);
+        v.rescan();
+        assert_eq!((v.notes.len(), v.notes[0].text.as_str()), (1, "newer"));
+        fs::remove_dir(dir.join("loop")).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

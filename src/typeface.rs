@@ -35,6 +35,15 @@ fn collection() -> Collection {
     Collection::new(CollectionOptions { shared: false, system_fonts: true })
 }
 
+/// How far the middle of a line is above its baseline, in ems.
+pub fn middle(font: &FontData) -> f32 {
+    middle_of(only(font.clone()).with_pixels_per_point(1.0).layout_no_wrap("x".into(), FontId::proportional(100.0), Color32::WHITE))
+}
+
+fn middle_of(g: std::sync::Arc<egui::Galley>) -> f32 {
+    g.rows.first().and_then(|r| r.glyphs.first()).map_or(0.0, |x| (x.pos.y - g.size().y / 2.0) / 100.0)
+}
+
 fn data(c: &mut Collection, name: &str, bold: bool, italic: bool) -> Option<FontData> {
     let (weight, style) = (if bold { FontWeight::BOLD } else { FontWeight::NORMAL }, if italic { FontStyle::Italic } else { FontStyle::Normal });
     let info = c.family_by_name(name)?;
@@ -72,6 +81,16 @@ pub fn family(name: &str, bold: bool, italic: bool) -> FontFamily {
     })
 }
 
+/// The same without the shift that puts it on one line with the app's own font: equations place each letter themselves.
+pub fn exact(name: &str, bold: bool, italic: bool) -> FontFamily {
+    family(&format!("={name}"), bold, italic)
+}
+
+/// How many fonts are ready: what was measured before another one was isn't right any more.
+pub fn loaded() -> usize {
+    FONTS.with_borrow(|f| f.used.values().filter(|s| **s == State::Ready).count())
+}
+
 /// Once per frame, before anything is drawn: load the fonts the last frame asked for.
 pub fn load(ctx: &egui::Context) {
     FONTS.with_borrow_mut(|f| {
@@ -81,11 +100,20 @@ pub fn load(ctx: &egui::Context) {
             let new = match state {
                 State::Loading(at) if pass > at => State::Ready,
                 State::Wanted => {
-                    match data(system(f), &name, bold, italic) {
-                        Some(d) => {
+                    match data(system(f), name.trim_start_matches('='), bold, italic) {
+                        Some(mut d) => {
                             let id = key(&name, bold, italic);
-                            let family = et::InsertFontFamily { family: FontFamily::Name(id.as_str().into()), priority: et::FontPriority::Highest };
-                            ctx.add_font(et::FontInsert::new(&id, d, vec![family]));
+                            let family = |priority| vec![et::InsertFontFamily { family: FontFamily::Name(id.as_str().into()), priority }];
+                            if !name.starts_with('=') {
+                                // egui centers fonts in a row; this puts their letters on one line instead.
+                                let app = middle_of(ctx.fonts_mut(|v| v.layout_no_wrap("x".into(), FontId::proportional(100.0), Color32::WHITE)));
+                                d.tweak.y_offset_factor = app - middle(&d);
+                            }
+                            let mut emoji = emoji_font();
+                            emoji.tweak.y_offset_factor = d.tweak.y_offset_factor;
+                            ctx.add_font(et::FontInsert::new(&id, d, family(et::FontPriority::Highest)));
+                            // Then the app's emoji, not the system's.
+                            ctx.add_font(et::FontInsert::new(&format!("{id}:emoji"), emoji, family(et::FontPriority::Lowest)));
                             State::Loading(pass)
                         }
                         None => State::Missing,
