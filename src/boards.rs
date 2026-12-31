@@ -348,7 +348,7 @@ impl Sheet {
 
 fn parse(bytes: &[u8]) -> Option<Vec<(String, u64, Value)>> {
     let mut v: Value = serde_json::from_slice(bytes).ok()?;
-    let Value::Object(items) = v["items"].take() else { return None };
+    let Value::Object(items) = v.get_mut("items")?.take() else { return None };
     // (A time beyond this is damage; it would win for ever.)
     Some(items.into_iter().filter_map(|(id, mut e)| Some((id, e[0].as_u64().filter(|t| *t < 1 << 53)?, e.get_mut(1)?.take()))).collect())
 }
@@ -507,6 +507,14 @@ mod tests {
         let mut t: Vec<&str> = s.items.values().map(|i| i.text.as_str()).collect();
         t.sort();
         t
+    }
+
+    #[test]
+    fn damaged_files_are_no_board() {
+        for t in ["[]", "[1]", "5", "\"x\"", "null", "{}", "{\"items\":[]}"] {
+            assert!(parse(t.as_bytes()).is_none(), "{t}");
+        }
+        assert_eq!(parse(b"{\"items\":{\"a\":5,\"b\":[1,{}]}}").unwrap().len(), 1);
     }
 
     #[test]

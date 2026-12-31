@@ -77,7 +77,7 @@ fn parse(src: &str) -> Data {
             (["flow", "opacity", _], Some(v)) => d.opacity = v.clamp(0.0, 1.0),
             (["flow", "curvature", _], Some(v)) => d.curvature = v.clamp(0.1, 0.9),
             (["node", "spacing", _], Some(v)) => d.spacing = v.clamp(0.0, 100.0),
-            (["labelname", "size", _], Some(v)) => d.label_size = v.max(6.0),
+            (["labelname", "size", _], Some(v)) => d.label_size = v.clamp(6.0, 100.0),
             _ => {}
         }
     }
@@ -414,6 +414,12 @@ pub fn editor(ui: &mut egui::Ui, y: &mut Y) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_size_has_a_limit() {
+        // A font of this size doesn't fit in the picture of all letters, which ends the app.
+        assert_eq!(parse("A [5] B\nlabelname size 100000").label_size, 100.0);
+    }
 
     #[test]
     fn star_takes_the_rest_and_nodes_fit() {

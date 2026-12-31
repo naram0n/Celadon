@@ -105,13 +105,17 @@ struct Reader {
     lines: Vec<Line>,
     i: usize,
     ok: bool,
+    depth: usize,
 }
+
+/// Lists and maps inside each other beyond this are not read: they would use up the stack.
+const DEEPEST: usize = 40;
 
 /// The block's values, and whether all of it was understood: only then can it be written back without losing text.
 pub fn parse(src: &str) -> (Y, bool) {
     let (lines, comment) = split_lines(src);
     let ind = lines.first().map(|l| l.ind).unwrap_or(0);
-    let mut r = Reader { lines, i: 0, ok: true };
+    let mut r = Reader { lines, i: 0, ok: true, depth: 0 };
     let y = r.block(ind);
     let ok = r.ok && !comment && r.i == r.lines.len() && matches!(y, Y::M(_));
     (y, ok)
@@ -142,7 +146,7 @@ fn split_lines(src: &str) -> (Vec<Line>, bool) {
             let body = &raw[from..k];
             let given = v.chars().find_map(|c| c.to_digit(10)).map(|n| ind + n as usize);
             let cut = given.or_else(|| body.iter().find(|b| !b.trim().is_empty()).map(|b| indent(b))).unwrap_or(0);
-            let text = body.iter().map(|b| &b[indent(b).min(cut)..]).collect::<Vec<_>>().join(if v.starts_with('>') { " " } else { "\n" });
+            let text = body.iter().map(|b| &b[b.floor_char_boundary(indent(b).min(cut))..]).collect::<Vec<_>>().join(if v.starts_with('>') { " " } else { "\n" });
             block = Some(text.trim_end().to_string());
         }
         out.push(Line { ind, text: t.to_string(), block });
@@ -155,6 +159,17 @@ impl Reader {
         self.lines.get(self.i).is_some_and(|l| l.ind == ind && is_item(&l.text) == item)
     }
 
+    fn deeper(&mut self, read: impl FnOnce(&mut Self) -> Y) -> Y {
+        if self.depth == DEEPEST {
+            self.ok = false;
+            return Y::default();
+        }
+        self.depth += 1;
+        let y = read(self);
+        self.depth -= 1;
+        y
+    }
+
     fn block(&mut self, ind: usize) -> Y {
         if self.at(ind, true) {
             let mut out = Vec::new();
@@ -163,14 +178,14 @@ impl Reader {
                 if rest.is_empty() {
                     self.i += 1;
                     out.push(match self.lines.get(self.i).map(|l| l.ind) {
-                        Some(child) if child > ind => self.block(child),
+                        Some(child) if child > ind => self.deeper(|r| r.block(child)),
                         _ => Y::S(String::new()),
                     });
                 } else if key_value(&rest).is_some() {
                     // "- key: v" starts a map whose keys sit two columns further in.
                     self.lines[self.i].ind = ind + 2;
                     self.lines[self.i].text = rest;
-                    out.push(self.block(ind + 2));
+                    out.push(self.deeper(|r| r.block(ind + 2)));
                 } else {
                     self.i += 1;
                     out.push(self.scalar(&rest));
@@ -191,7 +206,7 @@ impl Reader {
             let val = match (text, next) {
                 (Some(t), _) => Y::S(t),
                 _ if !v.is_empty() => self.scalar(v),
-                (_, Some((child, item))) if child > ind || (child == ind && item) => self.block(child),
+                (_, Some((child, item))) if child > ind || (child == ind && item) => self.deeper(|r| r.block(child)),
                 _ => Y::S(String::new()),
             };
             map.push((k.to_string(), val));
@@ -203,7 +218,7 @@ impl Reader {
         let v = v.trim();
         let inside = |a, b| v.strip_prefix(a).and_then(|r: &str| r.strip_suffix(b));
         if let Some(inner) = inside('[', ']') {
-            return Y::L(split_flow(inner).into_iter().map(|s| self.scalar(s)).collect());
+            return Y::L(split_flow(inner).into_iter().map(|s| self.deeper(|r| r.scalar(s))).collect());
         }
         if let Some(inner) = inside('{', '}') {
             let mut m = Vec::new();
@@ -211,7 +226,7 @@ impl Reader {
                 // A quoted key ends at its closing quote.
                 let from = kv.strip_prefix('"').and_then(|r| r.find('"')).map(|q| q + 2).unwrap_or(0);
                 match kv[from..].find(':') {
-                    Some(c) => m.push((unquote(&kv[..from + c]), self.scalar(&kv[from + c + 1..]))),
+                    Some(c) => m.push((unquote(&kv[..from + c]), self.deeper(|r| r.scalar(&kv[from + c + 1..])))),
                     None => self.ok = false,
                 }
             }
@@ -307,4 +322,20 @@ pub fn notes(out: &mut Vec<String>, y: &Y) {
     let spaced = n.lines().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with([' ', '\t']));
     out.push(if spaced { "notes: |2-" } else { "notes: |-" }.into());
     out.extend(n.lines().map(|l| if l.trim().is_empty() { String::new() } else { format!("  {l}") }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odd_text_is_no_crash() {
+        // A non-breaking space is two bytes long, more than the line before is indented.
+        let (y, _) = parse("notes: |\n x\n\u{a0}y");
+        assert_eq!(y.str("notes"), Some("x\n\u{a0}y"));
+        let deep = "[".repeat(20000) + &"]".repeat(20000);
+        let steps: String = (0..3000).map(|k| format!("{}-\n", " ".repeat(k))).collect();
+        assert!(!parse(&format!("a: {deep}")).1 && !parse(&format!("a:\n{steps}")).1);
+        assert!(parse("a:\n  - b: [1, [2, 3]]\n    c: {d: 4}").1);
+    }
 }

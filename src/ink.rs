@@ -86,6 +86,7 @@ impl App {
                 let mut undo = ui.add_enabled(!b.strokes.is_empty(), egui::Button::new("Undo stroke")).clicked();
                 undo |= ui.memory(|m| m.focused().is_none()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z));
                 if undo && b.strokes.pop().is_some() {
+                    b.drawing = false; // it may have been the one still being drawn
                     b.changed = Some(Instant::now());
                 }
                 if ui.add_enabled(!b.strokes.is_empty(), egui::Button::new("Clear")).clicked() {
@@ -193,7 +194,7 @@ impl Board {
             self.drawing = false;
             self.changed = Some(Instant::now());
         }
-        if right && paper.contains(at) && resp.is_pointer_button_down_on() {
+        if right && !self.drawing && paper.contains(at) && resp.is_pointer_button_down_on() {
             let n = self.strokes.len();
             self.strokes.retain(|s| s.iter().all(|q| q.distance(on(at)) > 9.0));
             if self.strokes.len() < n {

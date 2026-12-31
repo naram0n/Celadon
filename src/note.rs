@@ -1510,6 +1510,18 @@ mod tests {
         }
         frame(&mut app, vec![button(paper + Vec2::splat(30.0), false)]);
         assert_eq!(app.board.as_ref().unwrap().drawn(), [6]);
+        // Rubbing out waits for the end of a stroke; undo takes away the one being drawn, and moving on adds to no other.
+        frame(&mut app, vec![button(paper, true)]);
+        let right = |pressed| egui::Event::PointerButton { pos: paper, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![right(true)]);
+        frame(&mut app, vec![right(false)]);
+        assert_eq!(app.board.as_ref().unwrap().drawn().len(), 2);
+        for left in [1, 0] {
+            frame(&mut app, vec![egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }]);
+            frame(&mut app, vec![egui::Event::PointerMoved(paper + Vec2::splat(50.0 + left as f32))]);
+            assert_eq!(app.board.as_ref().unwrap().drawn(), [6][..left]);
+        }
+        frame(&mut app, vec![button(paper, false)]);
         frame(&mut app, vec![]);
         app.insert_equation(&ctx, "x^2", false);
         let (a, b) = text.split_once(" world").unwrap();
