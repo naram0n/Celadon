@@ -114,7 +114,13 @@ fn desktop() -> io::Result<PathBuf> {
     }
 }
 
-#[cfg(not(windows))]
+/// There is no desktop on Android.
+#[cfg(target_os = "android")]
+fn desktop() -> io::Result<PathBuf> {
+    Ok(android::DOCUMENTS.into())
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
 fn desktop() -> io::Result<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Desktop")).ok_or_else(|| io::Error::other("no home folder"))
 }

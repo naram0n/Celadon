@@ -1,0 +1,5 @@
+<!-- A sheet of paper with lines on it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#1F4D3A" android:pathData="M38,32h22l12,12v32h-34z" />
+    <path android:strokeColor="#ACE1AF" android:strokeWidth="3" android:pathData="M44,50h20M44,58h20M44,66h13" />
+</vector>

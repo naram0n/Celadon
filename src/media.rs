@@ -148,7 +148,7 @@ pub fn show(ui: &mut egui::Ui, body: &str, look: &Look) -> Option<Edit> {
     if let Some(mut f) = form.take() {
         let mut close = false;
         let modal = egui::Modal::new(id).show(ui.ctx(), |ui| {
-            ui.set_width(360.0);
+            ui.set_width(crate::fit(ui.ctx(), 360.0));
             if let Some(new) = f.show(ui, &p, &mut close) {
                 out = Some(Edit::Text(change(body, f.old.as_deref(), new)));
                 close = true;

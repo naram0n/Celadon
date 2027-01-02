@@ -355,8 +355,18 @@ impl Sheet {
     fn pointer(&mut self, ui: &egui::Ui, r: &egui::Response) {
         let (area, p) = (r.rect, ui.painter());
         let left = egui::PointerButton::Primary;
-        let (space, shift, scroll, pinch, press, now) = ui.input(|i| (i.key_down(egui::Key::Space), i.modifiers.shift, i.smooth_scroll_delta().y, i.zoom_delta(), i.pointer.press_origin(), i.pointer.latest_pos()));
+        let (space, shift, scroll, pinch, press, now) = ui.input(|i| (i.key_down(egui::Key::Space), i.modifiers.shift, i.smooth_scroll_delta().y, i.zoom_delta(), i.pointer.press_origin(), i.pointer.interact_pos()));
         let hand = space && self.view.typing.is_none();
+        // Two fingers move the view and zoom it. What the first one began before the second came down doesn't count.
+        if let Some(t) = ui.input(|i| i.multi_touch()).filter(|t| area.contains(t.center_pos)) {
+            if matches!(self.view.drag, Some(Drag::Draw(_) | Drag::Marquee { .. })) {
+                self.view.drag = None;
+            }
+            self.finish_drag();
+            self.view.zoom_at(area, t.center_pos, t.zoom_delta);
+            self.view.mid -= t.translation_delta / self.view.zoom;
+            return;
+        }
         if let Some(at) = r.hover_pos() {
             let by = pinch * if pinch == 1.0 { (scroll * 0.002).exp() } else { 1.0 };
             if by != 1.0 {
@@ -621,7 +631,7 @@ impl Sheet {
             }
         }
         if self.order.is_empty() && self.view.typing.is_none() && self.view.drag.is_none() {
-            let text = if self.importing() { "Adding pictures…" } else { "Drop pictures here, or paste one with Ctrl+V" };
+            let text = if self.importing() { "Adding pictures…" } else if cfg!(target_os = "android") { "Add pictures with the first button above" } else { "Drop pictures here, or paste one with Ctrl+V" };
             p.text(area.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(16.0), pal().faint);
         }
         self.text_box(ui, m);
@@ -652,7 +662,7 @@ impl Sheet {
         };
         let button = |ui: &mut egui::Ui, icon: &str, label: &str, on: bool| icons::button(ui, icon, label, 28.0, if on { accent() } else { p.text }, p.hover, on).clicked();
         ui.spacing_mut().item_spacing.x = 2.0;
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "android")) {
             add = button(ui, "image-plus", "Add pictures (or drop them on the board, or paste one)", false);
             line(ui);
         }
@@ -787,6 +797,10 @@ impl App {
         if add {
             let owner = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
             s.import(&ctx, s.view.mid, move || boards::pick(owner).into_iter().map(Source::File).collect());
+        }
+        #[cfg(target_os = "android")]
+        if add {
+            s.import(&ctx, s.view.mid, || android::pick().into_iter().map(Source::File).collect());
         }
         let _ = add;
         self.boards.insert(name, s);

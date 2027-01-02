@@ -696,7 +696,7 @@ fn task_box(ui: &mut egui::Ui, done: bool, body: f32) -> Option<Tick> {
     let mut ticked = inside.put(at, egui::Checkbox::without_text(&mut done.clone())).changed().then_some(Tick::Flip);
     let can = Rect::from_center_size(at.center() - Vec2::new(size + 7.0, 0.0), Vec2::splat(size + 4.0));
     let near = |q: Pos2| can.union(at).expand(2.0).contains(q) && ui.clip_rect().contains(q) && ui.ctx().layer_id_at(q) == Some(ui.layer_id());
-    if done && ui.ctx().pointer_latest_pos().is_some_and(near) {
+    if done && crate::pointer_at(ui.ctx()).is_some_and(near) {
         let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(can).id_salt("task-trash"));
         inside.painter().rect_filled(can, 4.0, pal().panel);
         if icons::button(&mut inside, "trash", "Remove this to-do", can.width(), pal().text, pal().hover, false).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {

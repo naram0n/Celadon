@@ -350,17 +350,27 @@ fn row(ui: &mut egui::Ui, name: &str, desc: &str, control: impl FnOnce(&mut egui
     }
     let p = pal();
     let w = ui.available_width();
-    ui.horizontal(|ui| {
+    let text = |ui: &mut egui::Ui, width: f32| {
         ui.vertical(|ui| {
-            ui.set_width((w - 270.0).max(w * 0.5));
+            ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(RichText::new(name).size(15.0).color(p.text));
             if !desc.is_empty() {
                 ui.label(RichText::new(desc).size(12.5).color(p.muted));
             }
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
-    });
+    };
+    let side = egui::Layout::right_to_left(egui::Align::Center);
+    if w < 300.0 {
+        // No room beside each other on a phone.
+        text(ui, w);
+        ui.allocate_ui_with_layout(Vec2::new(w, 28.0), side, control);
+    } else {
+        ui.horizontal(|ui| {
+            text(ui, (w - 270.0).max(w * 0.5));
+            ui.with_layout(side, control);
+        });
+    }
     ui.add_space(8.0);
     line(ui, p.border);
     ui.add_space(8.0);
@@ -454,13 +464,13 @@ impl App {
         let mut open = true;
         let mut vault = None;
         let screen = ctx.content_rect();
-        let size = Vec2::new(980.0, 680.0).min(screen.size() - Vec2::new(60.0, 100.0));
+        let size = Vec2::new(980.0, 680.0).min(screen.size() - if self.narrow { Vec2::new(16.0, 60.0) } else { Vec2::new(60.0, 100.0) });
         let frame = egui::Frame::window(&ctx.global_style()).fill(p.bg).inner_margin(0.0);
         let window = egui::Window::new("Settings").id(egui::Id::unique("settings")).open(&mut open).frame(frame).title_frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8))).collapsible(false);
-        window.default_size(size).min_size([560.0, 320.0]).default_pos(screen.center() - size / 2.0 - Vec2::new(0.0, 20.0)).show(ctx, |ui| {
+        window.default_size(size).min_size(size.min(Vec2::new(560.0, 320.0))).default_pos(screen.center() - size / 2.0 - Vec2::new(0.0, 20.0)).show(ctx, |ui| {
             let side = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 4));
             let mut picked = false;
-            egui::Panel::left("settings-nav").exact_size(210.0).resizable(false).frame(side).show(ui, |ui| {
+            egui::Panel::left("settings-nav").exact_size(if self.narrow { 120.0 } else { 210.0 }).resizable(false).frame(side).show(ui, |ui| {
                 ui.add_space(6.0);
                 chrome::search_box(ui, &mut self.settings_query, "Search settings...", p.bg);
                 let searching = !self.settings_query.trim().is_empty();
@@ -497,7 +507,7 @@ impl App {
             if picked {
                 self.settings_query.clear();
             }
-            let main = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 4, top: 4, bottom: 8 });
+            let main = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: if self.narrow { 10 } else { 28 }, right: 4, top: 4, bottom: 8 });
             egui::CentralPanel::default().frame(main).show(ui, |ui| {
                 let q = self.settings_query.trim().to_lowercase();
                 egui::ScrollArea::vertical().id_salt(("settings", if q.is_empty() { format!("{page:?}") } else { "search".into() })).auto_shrink([false, false]).show(ui, |ui| {

@@ -320,7 +320,7 @@ fn picker(ui: &egui::Ui, p: &Pal, st: &mut State) -> bool {
     let Some(mut pick) = st.pick.take() else { return false };
     let mut chosen: Option<String> = None;
     let modal = egui::Modal::new(egui::Id::unique("warframe-pick")).frame(egui::Frame::window(ui.style()).inner_margin(12.0)).show(ui.ctx(), |ui| {
-        ui.set_width(560.0);
+        ui.set_width(crate::fit(ui.ctx(), 560.0));
         let hint = match pick.slot {
             "aura" => "Aura, stance or posture mod...",
             "exilus" => "Exilus mod...",

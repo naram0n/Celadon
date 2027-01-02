@@ -2,6 +2,8 @@
 //! Celadon: a local Markdown notes app laid out like the person's vault: a drill-down explorer with search,
 //! an editing toolbar, "/" commands, a command palette, graph code blocks and their plugins' features.
 
+#[cfg(target_os = "android")]
+mod android;
 mod backup;
 mod blocks;
 mod blur;
@@ -71,7 +73,12 @@ pub fn pal() -> Pal {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn main() -> eframe::Result {
+    start(Default::default())
+}
+
+fn start(mut options: eframe::NativeOptions) -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
 
@@ -87,7 +94,6 @@ fn main() -> eframe::Result {
     }
 
     let mut viewport = egui::ViewportBuilder::default().with_title("Celadon").with_inner_size([1440.0, 860.0]).with_min_inner_size([640.0, 400.0]);
-    let mut options = eframe::NativeOptions::default();
     if screenshot.is_some() {
         viewport = viewport.with_active(false);
         #[cfg(target_os = "windows")]
@@ -101,6 +107,8 @@ fn main() -> eframe::Result {
         "Celadon",
         options,
         Box::new(move |cc| {
+            #[cfg(target_os = "android")]
+            android::started(&cc.egui_ctx);
             fonts(&cc.egui_ctx);
             Ok(Box::new(App::new(screenshot)))
         }),
@@ -131,9 +139,15 @@ fn fonts(ctx: &egui::Context) {
     let mut defs = egui::FontDefinitions::default();
     let base = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     for (key, file) in [("ui", "segoeui.ttf"), ("bold", "segoeuib.ttf"), ("italic", "segoeuii.ttf"), ("bold italic", "segoeuiz.ttf")] {
-        match std::fs::read(format!("C:/Windows/Fonts/{file}")) {
+        // Android's own has all weights in one file.
+        let path = if !cfg!(target_os = "android") { format!("C:/Windows/Fonts/{file}") } else { format!("/system/fonts/Roboto-{}.ttf", if key.contains("italic") { "Italic" } else { "Regular" }) };
+        match std::fs::read(path) {
             Ok(b) => {
-                defs.font_data.insert(key.into(), Arc::new(egui::FontData::from_owned(b)));
+                let mut font = egui::FontData::from_owned(b);
+                if cfg!(target_os = "android") && key.contains("bold") {
+                    font.tweak.coords.push(b"wght", 700.0);
+                }
+                defs.font_data.insert(key.into(), Arc::new(font));
                 if key == "ui" {
                     defs.families.entry(FontFamily::Proportional).or_default().insert(0, key.into());
                 } else {
@@ -200,6 +214,16 @@ fn style(ctx: &egui::Context) {
     });
 }
 
+/// Where the mouse is, or where the screen was last touched: the buttons that show there are still there for the next tap.
+fn pointer_at(ctx: &egui::Context) -> Option<Pos2> {
+    ctx.pointer_interact_pos().or_else(|| ctx.data(|d| d.get_temp(egui::Id::unique("touched"))))
+}
+
+/// A window's width, or as much of it as the screen has room for.
+fn fit(ctx: &egui::Context, width: f32) -> f32 {
+    width.min(ctx.content_rect().width() - 40.0)
+}
+
 fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
@@ -239,6 +263,8 @@ struct App {
     history: Vec<String>,
     hist_pos: usize,
     left_open: bool,
+    /// A phone's screen: the explorer and the note take turns.
+    narrow: bool,
     /// Where the ribbon starts: beside the explorer, also while that is hidden, so its buttons stay under the mouse.
     ribbon_left: f32,
     editing: bool,
@@ -344,9 +370,15 @@ fn shot_dir() -> PathBuf {
     std::env::temp_dir().join(format!("celadon-shot-{}-{:?}", std::process::id(), std::thread::current().id()))
 }
 
+#[cfg(not(target_os = "android"))]
 fn default_vault() -> PathBuf {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(|| ".".into());
     home.join("Documents").join("Celadon")
+}
+
+#[cfg(target_os = "android")]
+fn default_vault() -> PathBuf {
+    PathBuf::from(android::DOCUMENTS).join("Celadon")
 }
 
 impl App {
@@ -371,6 +403,7 @@ impl App {
             history: Vec::new(),
             hist_pos: 0,
             left_open: true,
+            narrow: false,
             ribbon_left: 0.0,
             editing: set.open_editing,
             set,
@@ -543,6 +576,7 @@ impl App {
         self.tend_boards(false);
         self.flush();
         self.active = k;
+        self.left_open &= !self.narrow;
         pictures::forget_board(|_, _| true); // they load again in a moment
         self.slash = None;
         self.live = None;
@@ -1046,7 +1080,7 @@ impl App {
         if esc {
             keep = false;
         }
-        egui::Window::new("Command palette").title_bar(false).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 80.0]).fixed_size([560.0, 380.0]).show(ctx, |ui| {
+        egui::Window::new("Command palette").title_bar(false).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 80.0]).fixed_size([fit(ctx, 560.0), 380.0]).show(ctx, |ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Select a command...").desired_width(f32::INFINITY).font(FontId::proportional(16.0)));
             r.request_focus();
             if r.changed() {
@@ -1081,7 +1115,7 @@ impl App {
         let title = chrome::title(&name);
         let mut done = false;
         let modal = egui::Modal::new(egui::Id::unique("confirm-delete")).show(ctx, |ui| {
-            ui.set_width(380.0);
+            ui.set_width(fit(ctx, 380.0));
             ui.label(RichText::new("Delete file").font(bold(18.0)));
             ui.add_space(8.0);
             let to = if self.set.delete_forever { "It will be permanently deleted." } else { "It will be moved to the vault's .trash folder." };
@@ -1105,7 +1139,7 @@ impl App {
         let p = pal();
         let mut w = self.note_width();
         let mut changed = false;
-        let slider = self.on("custom-note-width") && self.set.is(F::WidthSlider) && self.set.is(F::Readable);
+        let slider = self.on("custom-note-width") && self.set.is(F::WidthSlider) && self.set.is(F::Readable) && !self.narrow;
         let mut toggle = false;
         if !slider && self.dirty_since.is_none() && !self.set.is(F::Words) && !self.set.is(F::ModeStatus) {
             return;
@@ -1183,13 +1217,47 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.draw(ui);
+        // (On a phone, system bars and the keyboard cover the rest.)
+        let free = ui.ctx().content_rect();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(free), |ui| self.draw(ui));
         // A video stops when its note is left.
         let note = self.current.filter(|_| !self.editing).map(|i| &self.vault.notes[i].name);
         if self.player.playing.as_ref().is_some_and(|p| Some(&p.0) != note) {
             self.player.playing = None;
         }
         self.player.place(ui.ctx(), frame);
+    }
+
+    #[cfg(target_os = "android")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        android::input(ctx, raw);
+    }
+
+    #[cfg(target_os = "android")]
+    fn output_hook(&mut self, ctx: &egui::Context, out: &mut egui::FullOutput) {
+        android::output(ctx, out);
+    }
+
+    /// Android puts the app in the background, and may end it there without a word.
+    #[cfg(target_os = "android")]
+    fn save(&mut self, _: &mut dyn eframe::Storage) {
+        for s in self.boards.values_mut() {
+            s.finish_typing();
+        }
+        // (Not waiting for pictures: the picker may be what is in front.)
+        self.tend_boards(false);
+        self.flush();
+    }
+
+    /// Only then, and not while the person types.
+    #[cfg(target_os = "android")]
+    fn auto_save_interval(&self) -> Duration {
+        Duration::MAX
+    }
+
+    #[cfg(target_os = "android")]
+    fn persist_egui_memory(&self) -> bool {
+        false
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1220,10 +1288,40 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Android's back: close what is open on top, then go to the explorer, up its folders, and out of the app.
+    #[cfg(target_os = "android")]
+    fn back_key(&mut self, ctx: &egui::Context) {
+        if !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)) {
+            return;
+        }
+        let up = match &self.loc {
+            Loc::Folder(f) if f.is_empty() => None,
+            Loc::Folder(f) => Some(chrome::parent(f).to_string()),
+            Loc::Bookmarks => Some(String::new()),
+        };
+        if egui::Popup::is_any_open(ctx) {
+            egui::Popup::close_all(ctx);
+        } else if self.palette.is_some() || self.slash.is_some() || ctx.memory(|m| m.top_modal_layer().is_some()) {
+            // These close with Escape.
+            ctx.input_mut(|i| i.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }));
+        } else if self.settings.is_some() || self.picker.is_some() || self.board.is_some() {
+            (self.settings, self.picker, self.board) = (None, None, None);
+        } else if !self.left_open {
+            self.left_open = true;
+        } else if let Some(f) = up {
+            self.set_loc(Loc::Folder(f));
+        } else {
+            android::leave();
+        }
+    }
+
     /// One frame of the whole window (apart from eframe, so tests can run it without one).
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         typeface::load(&ctx);
+        if let Some(at) = ctx.input(|i| i.pointer.interact_pos().filter(|_| i.any_touches())) {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("touched"), at));
+        }
         let light = match self.set.scheme.as_str() {
             "light" => true,
             "system" => ctx.system_theme() == Some(egui::Theme::Light),
@@ -1263,6 +1361,8 @@ impl App {
         if self.blurred(ui) {
             return;
         }
+        #[cfg(target_os = "android")]
+        self.back_key(&ctx);
         self.shortcuts(&ctx);
         self.sync_current();
         if self.hide_cursor {
@@ -1270,26 +1370,34 @@ impl App {
         }
 
         let (panel, bg) = (egui::Frame::new().fill(p.panel), egui::Frame::new().fill(p.bg));
-        if self.left_open {
+        self.narrow = ctx.content_rect().width() < 600.0;
+        if self.left_open && !self.narrow {
             // The original's sidebar takes about a fifth of the window.
             let width = (ctx.content_rect().width() * 0.19).clamp(280.0, 490.0);
             egui::Panel::left("sidebar").default_size(width).min_size(220.0).frame(bg).show(ui, |ui| self.sidebar(ui));
             self.ribbon_left = ui.available_rect_before_wrap().left();
         }
         egui::Panel::top("top").exact_size(40.0).frame(panel).show(ui, |ui| self.top_row(ui));
-        if self.set.is(F::TabTitle) {
+        if self.narrow {
+            self.ribbon_left = ui.available_rect_before_wrap().left();
+        }
+        let covered = self.narrow && self.left_open;
+        if self.set.is(F::TabTitle) && !covered {
             egui::Panel::top("header").exact_size(38.0).show_separator_line(false).frame(bg).show(ui, |ui| self.view_header(ui));
         }
-        if self.current.is_some() && self.on("editing-toolbar") && self.set.is(F::Toolbar) {
+        if !covered && self.current.is_some() && self.on("editing-toolbar") && self.set.is(F::Toolbar) {
             egui::Panel::top("toolbar").exact_size(if self.set.folded { toolbar::FOLDED } else { toolbar::HEIGHT }).show_separator_line(false).frame(panel).show(ui, |ui| self.toolbar(ui));
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| match (self.current, self.board_name()) {
+            _ if covered => self.sidebar(ui),
             (Some(i), _) => self.note_body(ui, i),
             (_, Some(b)) => self.board_body(ui, b),
             _ => self.home(ui),
         });
         self.tend_boards(false);
-        self.status_bar(&ctx);
+        if !covered {
+            self.status_bar(&ctx);
+        }
         if let Some(said) = self.backup.as_ref().and_then(|b| b.try_recv().ok()) {
             self.status = said;
             self.backup = None;
@@ -1378,6 +1486,32 @@ mod tests {
         assert_eq!(plural(1, "note"), "1 note");
         assert_eq!(plural(3, "folder"), "3 folders");
         assert_eq!(char_byte("héllo", 2), 3);
+    }
+
+    /// On a phone's screen the explorer and the note take turns, and a finger that is lifted leaves no mouse behind.
+    #[test]
+    fn a_narrow_screen_and_touch() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        let mut app = App::new(Some(PathBuf::from("unused.png")));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(411.0, 860.0)));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| app.draw(ui));
+            out.textures_delta.clear();
+        };
+        frame(&mut app, vec![]);
+        assert!(app.narrow && app.left_open, "it starts with the explorer");
+        let i = app.vault.find("Welcome");
+        app.select(i, false);
+        assert!(!app.left_open, "the note takes its place");
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        // (Tabs, header, toolbar, title: the first paragraph is below.)
+        let pos = Pos2::new(120.0, 285.0);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(&mut app, vec![button(false), egui::Event::PointerGone]);
+        assert!(app.live.is_some(), "a tap on the text types there");
     }
 
     /// Drives the real window without a screen: types, clicks and checks what lands in the note.

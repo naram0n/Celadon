@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.naram0n.celadon">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- A vault is a plain folder that other apps (a sync tool, say) write to as well. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <application android:label="Celadon" android:icon="@drawable/icon" android:extractNativeLibs="true" android:allowBackup="false" android:theme="@style/App">
+        <activity android:name=".StartActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- configChanges: the app redraws itself and must not be started over. -->
+        <activity android:name=".MainActivity" android:exported="false" android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode|locale|layoutDirection|fontScale|touchscreen|colorMode">
+            <meta-data android:name="android.app.lib_name" android:value="celadon" />
+        </activity>
+    </application>
+</manifest>

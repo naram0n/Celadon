@@ -65,7 +65,7 @@ impl App {
     /// The menu's entries for a note or folder. Returns the one picked.
     pub fn item_menu(&self, ui: &mut egui::Ui, folder: bool, board: bool) -> Option<Act> {
         let red = Color32::from_rgb(230, 100, 100);
-        let all = [(Act::Rename, "Rename…", true), (Act::Icon, "Change icon…", self.on("custom-sidebar-icons")), (Act::Color, "Change text color…", true), (Act::Move, "Move to folder…", !folder || board), (Act::Reveal, "Show in system explorer", true), (Act::Delete, "Delete", !folder || board)];
+        let all = [(Act::Rename, "Rename…", true), (Act::Icon, "Change icon…", self.on("custom-sidebar-icons")), (Act::Color, "Change text color…", true), (Act::Move, "Move to folder…", !folder || board), (Act::Reveal, "Show in system explorer", !cfg!(target_os = "android")), (Act::Delete, "Delete", !folder || board)];
         let mut picked = None;
         for (act, label, _) in all.into_iter().filter(|a| a.2) {
             let label = RichText::new(label);
@@ -108,11 +108,11 @@ impl App {
         let p = pal();
         let mut done = false;
         let modal = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
-            ui.set_width(match ask.act {
+            ui.set_width(fit(ctx, match ask.act {
                 Act::Move => 560.0,
                 Act::Color => 300.0,
                 _ => 420.0,
-            });
+            }));
             let (verb, hint) = match ask.act {
                 Act::Rename => ("Rename", "New name"),
                 Act::Vault => ("Rename", "Leave empty for the folder's name"),

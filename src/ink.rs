@@ -64,7 +64,7 @@ impl App {
         let Some(mut b) = self.board.take() else { return };
         let p = pal();
         let (mut open, mut insert) = (true, false);
-        egui::Window::new("Draw an equation").open(&mut open).collapsible(false).default_size([640.0, 430.0]).min_size([420.0, 340.0]).default_pos(ctx.content_rect().center() - Vec2::new(320.0, 220.0)).show(ctx, |ui| {
+        egui::Window::new("Draw an equation").open(&mut open).collapsible(false).default_size([fit(ctx, 640.0), 430.0]).min_size([fit(ctx, 420.0), 340.0]).default_pos(ctx.content_rect().center() - Vec2::new(320.0, 220.0)).show(ctx, |ui| {
             let height = (ui.available_height() - if b.below > 0.0 { b.below } else { 190.0 }).max(140.0);
             let (resp, paint) = ui.allocate_painter(Vec2::new(ui.available_width(), height), egui::Sense::click_and_drag());
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, "Paper to draw an equation on"));
@@ -175,7 +175,7 @@ impl Board {
         let (left, right, pressed, moves, at) = ui.input(|i| {
             // Every place the mouse was in this frame, for smooth curves.
             let moves: Vec<Pos2> = i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).collect();
-            (i.pointer.primary_down(), i.pointer.secondary_down(), i.pointer.primary_pressed(), moves, i.pointer.latest_pos())
+            (i.pointer.primary_down(), i.pointer.secondary_down(), i.pointer.primary_pressed(), moves, i.pointer.interact_pos())
         });
         let Some(at) = at else { return };
         let on = |q: Pos2| (paper.shrink(2.0).clamp(q) - paper.min).to_pos2();

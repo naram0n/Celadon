@@ -302,7 +302,7 @@ pub fn notes(ui: &mut egui::Ui, p: &Pal, st: &mut State, can: bool, look: &Look,
     ui.add_space((height - (ui.cursor().top() - top)).max(0.0));
     let area = Rect::from_min_max(Pos2::new(ui.min_rect().left(), top), Pos2::new(ui.max_rect().right(), ui.cursor().top()));
     let ctx = ui.ctx().clone();
-    let here = ctx.pointer_latest_pos().is_some_and(|q| area.contains(q) && ui.clip_rect().contains(q) && ctx.layer_id_at(q) == Some(ui.layer_id()));
+    let here = crate::pointer_at(&ctx).is_some_and(|q| area.contains(q) && ui.clip_rect().contains(q) && ctx.layer_id_at(q) == Some(ui.layer_id()));
     if can && here && link.is_none() && ctx.output(|o| o.cursor_icon) != egui::CursorIcon::PointingHand {
         ctx.set_cursor_icon(egui::CursorIcon::Text);
         if ctx.input(|i| i.pointer.primary_clicked()) {

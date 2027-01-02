@@ -28,10 +28,14 @@ pub fn parent(path: &str) -> &str {
 }
 
 /// Open a picture, PDF or other non-note file with the program the computer uses for it.
+#[cfg(not(target_os = "android"))]
 pub fn open_outside(path: &std::path::Path) -> std::io::Result<()> {
     let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     std::process::Command::new(opener).arg(path).spawn().map(|_| ())
 }
+
+#[cfg(target_os = "android")]
+pub use crate::android::open as open_outside;
 
 /// Show a note or folder in the system's file explorer, selected.
 pub fn show_on_disk(path: &std::path::Path) -> std::io::Result<()> {
@@ -53,6 +57,9 @@ impl App {
     pub fn top_row(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            if self.narrow && icons::button(ui, "sidebar", "Show or hide the file explorer", 40.0, pal().text, pal().hover, self.left_open).clicked() {
+                self.left_open = !self.left_open;
+            }
             self.tab_bar(ui);
         });
     }
@@ -553,7 +560,7 @@ fn drag_rows(ui: &mut egui::Ui, rows: &[egui::Response], paths: &[String], p: &P
         }
     }
     let (from, dropped) = from?;
-    let at = ui.ctx().pointer_latest_pos()?;
+    let at = ui.ctx().pointer_interact_pos()?;
     let to = rows.iter().filter(|r| r.rect.center().y < at.y).count();
     if dropped {
         let mut new = paths.to_vec();

@@ -400,7 +400,7 @@ impl App {
                 group(ui, "File", any(&["backup"]), |ui| {
                     ui.add_space(6.0);
                     row(ui, &mut |ui| {
-                        let r = large(ui, "archive", pal().text, "Backup", "Copy this note or the whole vault to a folder on the desktop");
+                        let r = large(ui, "archive", pal().text, "Backup", if cfg!(target_os = "android") { "Copy this note or the whole vault to Documents/Celadon backups" } else { "Copy this note or the whole vault to a folder on the desktop" });
                         let menu = |b: &mut Bar, ui: &mut Ui| {
                             b.item(ui, "This note", "app:backup-note");
                             b.item(ui, "Whole vault", "app:backup-vault");
@@ -566,7 +566,7 @@ impl App {
         let Some(mut k) = self.picker.take() else { return };
         let mut open = true;
         let mut pick: Option<String> = None;
-        egui::Window::new("Symbols & Emoji").id(egui::Id::unique("picker")).open(&mut open).collapsible(false).default_size([500.0, 440.0]).min_width(320.0).default_pos(ctx.content_rect().center() - Vec2::new(250.0, 200.0)).show(ctx, |ui| {
+        egui::Window::new("Symbols & Emoji").id(egui::Id::unique("picker")).open(&mut open).collapsible(false).default_size([fit(ctx, 500.0), 440.0]).min_width(320.0).default_pos(ctx.content_rect().center() - Vec2::new(250.0, 200.0)).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for (emoji, name) in [(true, "Emoji"), (false, "Symbols")] {
                     if ui.selectable_label(k.emoji == emoji, name).clicked() {

@@ -26,9 +26,18 @@ Shortcuts: `Ctrl+N` new note, `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+E` edi
 
 The plugin features are written in Rust; the app does not run JavaScript. Settings lists the original plugins by name; their own code is not part of this project. From a vault made with the original app, this app reads (and never changes) the custom sidebar icons and note widths. Icons you pick here and its other settings live in `%APPDATA%/celadon`. The icons are [Lucide](https://lucide.dev)'s (ISC license, `src/lucide/LICENSE`). The emoji are [Twemoji](https://github.com/discord/twemoji), copyright Twitter, Inc. and other contributors, licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) (`src/emoji/LICENSE-GRAPHICS`) and made into a vector font (`src/emoji/README.md`).
 
-Warframe builds use the wiki data the Obsidian Graphs plugin saved in the vault (`wiki-cache.json`). Their pictures are downloaded from wiki.warframe.com with the system's `curl` the first time they are shown, then kept in `%APPDATA%/celadon/wiki-images`. The pictures of YouTube videos in a note come from i.ytimg.com the same way (`video-images`), and a video only loads YouTube's player (youtube-nocookie.com, on Windows inside the note, else in the browser) once it is clicked. Media backlogs look for covers: the titles in them are sent to Open Library (books), TMDB (movies and TV) or SteamGridDB (games), the last two only with a key, and a cover whose address the original plugin saved in the vault comes from that address. Covers are kept in `covers`. Nothing else uses the network, and the rest of your notes is never sent.
+Warframe builds use the wiki data the Obsidian Graphs plugin saved in the vault (`wiki-cache.json`). Their pictures are downloaded from wiki.warframe.com with the system's `curl` (on Android, its own HTTPS) the first time they are shown, then kept in `%APPDATA%/celadon/wiki-images`. The pictures of YouTube videos in a note come from i.ytimg.com the same way (`video-images`), and a video only loads YouTube's player (youtube-nocookie.com, on Windows inside the note, else in the browser) once it is clicked. Media backlogs look for covers: the titles in them are sent to Open Library (books), TMDB (movies and TV) or SteamGridDB (games), the last two only with a key, and a cover whose address the original plugin saved in the vault comes from that address. Covers are kept in `covers`. Nothing else uses the network, and the rest of your notes is never sent.
 
 `MECHANICS.md` lists where sizes, colors and formulas come from.
+
+## Android
+
+`celadon-android.apk` (Android 11 or later, 64-bit ARM) is under [Releases](https://github.com/naram0n/Celadon/releases). It asks for access to all files, because a vault is a plain folder that other apps, such as a sync tool, can use too. The vault is `Documents/Celadon` until you type another folder under Settings, General; backups go to `Documents/Celadon backups`.
+
+- On a narrow screen the explorer and the note take turns: the button at the top left or Android's back switches.
+- Hold a finger on something for its right-click menu. In a note that has Cut, Copy and Paste; a double tap selects a word.
+- On an image board, two fingers move and zoom the view.
+- Drawn equations can't be read (that needs Windows), and videos open outside the app.
 
 ## Build
 
@@ -36,5 +45,7 @@ Warframe builds use the wiki data the Obsidian Graphs plugin saved in the vault 
 cargo build --release
 cargo test
 ```
+
+For Android, `android/build.ps1` makes `dist/celadon-android.apk`; what it needs is listed at its top. The app's code is the same: `android/` holds the package and the Java around it, `src/android.rs` the other side of that.
 
 `celadon --screenshot out.png` draws a sample vault, saves a picture and exits.

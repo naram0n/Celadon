@@ -205,7 +205,8 @@ fn kept(folder: &str, url: &str, name: &str, part: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Windows, macOS and most Linux systems come with curl, so the app needs no network code of its own.
+/// Windows, macOS and most Linux systems come with curl, so the app needs no network code of its own. (Android: `android::web`.)
+#[cfg(not(target_os = "android"))]
 fn curl() -> std::process::Command {
     let mut c = std::process::Command::new("curl");
     c.args(["-sfL", "--proto", "=https", "--max-time", "30", "--max-filesize", "20000000"]);
@@ -219,17 +220,29 @@ fn curl() -> std::process::Command {
 
 /// What is at `url`. The address and `key` go in through a pipe, because other programs can see a command's arguments.
 pub fn web(url: &str, key: Option<&str>) -> Option<Vec<u8>> {
-    use std::io::Write;
     if !url.starts_with("https://") || url.contains(|c: char| c == '"' || c == '\\' || c.is_control()) {
         return None;
     }
-    let mut child = curl().args(["-K", "-"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().ok()?;
-    let header = key.map(|k| format!("header = \"Authorization: Bearer {k}\"\n")).unwrap_or_default();
-    child.stdin.take()?.write_all(format!("url = \"{url}\"\n{header}").as_bytes()).ok()?;
-    let out = child.wait_with_output().ok()?;
-    out.status.success().then_some(out.stdout)
+    #[cfg(target_os = "android")]
+    return crate::android::web(url, key);
+    #[cfg(not(target_os = "android"))]
+    {
+        use std::io::Write;
+        let mut child = curl().args(["-K", "-"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().ok()?;
+        let header = key.map(|k| format!("header = \"Authorization: Bearer {k}\"\n")).unwrap_or_default();
+        child.stdin.take()?.write_all(format!("url = \"{url}\"\n{header}").as_bytes()).ok()?;
+        let out = child.wait_with_output().ok()?;
+        out.status.success().then_some(out.stdout)
+    }
 }
 
+#[cfg(target_os = "android")]
+fn download(url: &str, part: &Path, to: &Path) -> Option<()> {
+    std::fs::write(part, web(url, None)?).ok()?;
+    std::fs::rename(part, to).ok()
+}
+
+#[cfg(not(target_os = "android"))]
 fn download(url: &str, part: &Path, to: &Path) -> Option<()> {
     let mut c = curl();
     c.arg("-o").arg(part).arg(url);

@@ -66,7 +66,7 @@ const MAX_COLUMNS: usize = 25;
 /// The buttons at the edges of a table while the mouse is at it: "+" at the right and at the bottom, "x" over the column the mouse
 /// is in. `area`: all of the table, also what isn't on the screen.
 fn table_buttons(ui: &mut egui::Ui, id: egui::Id, area: Rect, cells: &[markdown::Cell]) -> Option<Resize> {
-    let pos = ui.ctx().pointer_latest_pos()?;
+    let pos = pointer_at(ui.ctx())?;
     let right = cells.iter().map(|c| c.rect.right()).fold(area.left(), f32::max).min(area.right());
     let area = area.with_max_x(right);
     let shown = area.intersect(ui.clip_rect());
@@ -179,7 +179,7 @@ impl App {
             At::Drag(v) => (Some(v), Some(usize::MAX)),
             _ => (None, None),
         };
-        self.live = Some(Live { range, serial: self.serial, click, drag, hold: click.and_then(|_| ctx.pointer_latest_pos()).map(|p| p.y), cell });
+        self.live = Some(Live { range, serial: self.serial, click, drag, hold: click.and_then(|_| ctx.pointer_interact_pos()).map(|p| p.y), cell });
         let (a, b) = match at {
             At::Char(c) => (c, c),
             At::All => (0, len),
@@ -381,7 +381,9 @@ impl App {
     pub fn note_body(&mut self, ui: &mut egui::Ui, i: usize) {
         let p = pal();
         let avail = ui.available_width() - ui.spacing().scroll.allocated_width();
-        let width = if !self.set.is(F::Readable) {
+        let width = if self.narrow {
+            avail - 32.0
+        } else if !self.set.is(F::Readable) {
             avail - 80.0
         } else if self.on("custom-note-width") {
             (avail * self.note_width() / 100.0).clamp(280.0_f32.min(avail - 40.0), avail - 40.0)
@@ -601,9 +603,9 @@ impl App {
             }
             // Dragging over formatted text selects it, like the original: the piece turns into text with the selection in it.
             let plugin_block = opts.plugins && graphs::LANGS.contains(&lang.as_str());
-            // Not while a window above is dragged: it moves off the place where the mouse went down, so that looks free.
+            // (A finger scrolls instead.) Not while a window above is dragged: it moves off the place where the mouse went down, so that looks free.
             let ours = ctx.dragged_id().and_then(|d| ctx.read_response(d)).is_none_or(|d| d.layer_id == ui.layer_id());
-            let drag_origin = ctx.input(|q| q.pointer.press_origin().filter(|_| ours && q.pointer.primary_down() && q.pointer.is_decidedly_dragging()));
+            let drag_origin = ctx.input(|q| q.pointer.press_origin().filter(|_| ours && !q.any_touches() && q.pointer.primary_down() && q.pointer.is_decidedly_dragging()));
             if let Some(o) = drag_origin.filter(|&o| !plugin_block && begin.is_none() && rect.contains(o) && clip.contains(o) && ctx.layer_id_at(o) == Some(ui.layer_id())) {
                 if self.live.as_ref().is_none_or(|l| l.drag.is_none()) {
                     if !is_table {
@@ -613,7 +615,7 @@ impl App {
                     }
                 }
             }
-            let Some(pos) = ctx.pointer_latest_pos().filter(|&q| rect.contains(q) && clip.contains(q) && ctx.layer_id_at(q) == Some(ui.layer_id())) else { continue };
+            let Some(pos) = pointer_at(&ctx).filter(|&q| rect.contains(q) && clip.contains(q) && ctx.layer_id_at(q) == Some(ui.layer_id())) else { continue };
             // Plugin blocks have clicks of their own, so they get an edit button (graphs have it in their frame); anything
             // else is edited by clicking it.
             if is_graph {
@@ -1041,7 +1043,30 @@ impl App {
                 out.state.cursor.set_char_range(selected);
                 out.state.clone().store(&ctx, eid);
             }
+            // A long press is the right-click here, and its touch took the selection away.
+            #[cfg(target_os = "android")]
+            {
+                let held = egui::Id::unique("held selection");
+                if ctx.input(|q| q.pointer.any_pressed()) {
+                    ctx.data_mut(|d| d.insert_temp(held, selected));
+                }
+                if let Some(s) = ctx.data(|d| d.get_temp::<Option<egui::text::CCursorRange>>(held)).flatten().filter(|_| out.response.response.secondary_clicked()) {
+                    out.state.cursor.set_char_range(Some(s));
+                    out.state.clone().store(&ctx, eid);
+                }
+            }
             out.response.response.context_menu(|ui| {
+                #[cfg(target_os = "android")]
+                for (label, event) in [("Cut", Some(egui::Event::Cut)), ("Copy", Some(egui::Event::Copy)), ("Paste", None)] {
+                    if ui.button(label).clicked() {
+                        ctx.memory_mut(|m| m.request_focus(eid)); // in time for the event
+                        match event {
+                            Some(e) => android::send(e),
+                            None => android::paste(),
+                        }
+                        ui.close();
+                    }
+                }
                 for id in ["list-table", "bold", "italic", "table"] {
                     let c = editor::find(id).unwrap();
                     if ui.button(c.name.trim_start_matches("Editing Toolbar: ")).clicked() {
@@ -1098,7 +1123,7 @@ impl App {
     /// While a drag is held in reading view, the selection follows the mouse, and the pieces above and below join the
     /// text being typed in as the mouse reaches them, so a selection can cover several of them.
     fn drag_select(&mut self, ctx: &egui::Context, i: usize, eid: egui::Id, out: &egui::text_edit::TextEditOutput) {
-        let (held, origin, p) = ctx.input(|q| (q.pointer.primary_down(), q.pointer.press_origin(), q.pointer.latest_pos()));
+        let (held, origin, p) = ctx.input(|q| (q.pointer.primary_down(), q.pointer.press_origin(), q.pointer.interact_pos()));
         let Some(l) = self.live.as_mut() else { return };
         if !held {
             l.drag = None;
@@ -1156,7 +1181,7 @@ impl App {
                 })
             }
             // Pressing the mouse on the menu takes the focus off the note; the menu must outlive that to be clicked.
-            _ => self.slash.take().filter(|s| ctx.pointer_latest_pos().is_some_and(|q| s.rect.contains(q))),
+            _ => self.slash.take().filter(|s| ctx.pointer_interact_pos().is_some_and(|q| s.rect.contains(q))),
         };
         if self.slash_off.is_some() && self.slash.as_ref().map(|s| s.start) == self.slash_off {
             self.slash = None;

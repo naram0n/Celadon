@@ -1,0 +1,30 @@
+# The Android build of the app in ../src: see build.ps1. (A package of its own, as Android needs a library and other eframe features.)
+[package]
+name = "celadon-android"
+version = "0.4.0" # the same as in ../Cargo.toml
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "celadon"
+path = "../src/main.rs"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+# "persistence" has the app save when Android puts it in the background.
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "links", "system_fonts", "persistence", "android-native-activity"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+serde_json = "1"
+fontique = { version = "0.13", default-features = false, features = ["system"] }
+emojis = "0.9"
+unicode_names2 = "4"
+jni = "0.21"
+winit = { version = "0.30", default-features = false } # for its type of the Android app
+
+[profile.release]
+opt-level = 3
+strip = true
+
+[workspace]
